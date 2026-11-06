@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行产物与本地缓存（不入库）
+/.cache/
+/runs/
+/logs/
+/diagnostics/
+/checkpoints/**/checkpoint_iter_*
+/.dsh-token-frugal/
+*.npz
+*.mp4
+*.avi
+
+# 编辑器 / 系统
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,574 @@
+{
+  "contract_version": "uz05_iface_v5",
+  "stage": "joint_tracking_v16",
+  "version": "joint_tracking_pos_v16_model20261104",
+  "checkpoint_root": "checkpoints",
+  "stage_order": [
+    "joint_tracking_simple",
+    "joint_tracking_simple_axle",
+    "joint_tracking_simple_support",
+    "joint_tracking_simple_support_axle",
+    "joint_tracking_simple_tight_axle",
+    "joint_tracking_simple_tight_survival",
+    "joint_tracking_simple_responsive",
+    "joint_tracking_simple_responsive_survival",
+    "joint_tracking_simple_recovery",
+    "joint_tracking_v16",
+    "joint_tracking_v15",
+    "joint_tracking_v14",
+    "joint_tracking_v13",
+    "joint_tracking_v12",
+    "joint_tracking_v11",
+    "joint_tracking_v10",
+    "joint_tracking_v9",
+    "joint_tracking_v8",
+    "joint_tracking_v7",
+    "joint_tracking_v6",
+    "joint_tracking_v5",
+    "joint_tracking_v4",
+    "joint_tracking_v3",
+    "joint_tracking_v2",
+    "joint_tracking",
+    "stand",
+    "low_speed",
+    "high_speed",
+    "steering",
+    "rotation",
+    "airborne",
+    "stairs",
+    "jump",
+    "recovery"
+  ],
+  "model_xml_sha256": "2056cd5704b33708e9cd4e185db236ff92e8928612a572a478942034199f34f8",
+  "model_xml_path": "/home/p/下载/WheelLeg/models/uz05_20261104/uz05_rl.xml",
+  "actuator_config": {
+    "joint": {
+      "kp": 100.0,
+      "kd": 4.0,
+      "torque_limit": 20.0,
+      "torque_per_amp": 1.0,
+      "velocity_limit": 10.47,
+      "peak_torque_limit": 40.0,
+      "over_temperature_c": 100.0
+    },
+    "actuator_update_mode": "motor_substep",
+    "actuator_dt_s": 0.002,
+    "action_mode": "independent_wheel_velocity_circular_joint_position_v1",
+    "wheel_velocity_scale_rad_s": 48.0,
+    "joint_position_scale_rad": 3.141592653589793,
+    "joint_angle_observation": "wrapped_at_pi",
+    "wheel": {
+      "speed_kp_a_per_rad_s": 1.25,
+      "speed_ki_a_per_rad_s2": 0.0,
+      "speed_error_limit": 8.0,
+      "integral_limit_a": 8.0,
+      "torque_per_amp_joint": 0.246,
+      "current_limit_a": 10.0,
+      "esc_current_limit_a": 20.0,
+      "joint_torque_limit": 2.46,
+      "stall_torque_limit": 3.69,
+      "velocity_limit": 59.79,
+      "no_load_velocity": 61.47,
+      "no_load_current_a": 0.63,
+      "efficiency": 0.7,
+      "gear_ratio": 15.764705882352942
+    },
+    "control_dt_s": 0.008
+  },
+  "observation_reference": "stop_anchor_straight_heading_entry_else_zero_v1",
+  "environment_config": {
+    "robot": {
+      "wheel_radius": 0.055,
+      "leg_length_min": 0.15,
+      "leg_length_max": 0.34,
+      "hip_joint_limit": 1.2,
+      "tendon_limit": 0.388,
+      "reset_height": 0.315,
+      "closed_chain_reset": true,
+      "reset_projection_attempts": 8,
+      "nominal_stand_height": 0.2645,
+      "nominal_leg_length": 0.2098,
+      "control_substeps": 4,
+      "command_accel_limit": 0.75,
+      "command_yaw_accel_limit": 4.0
+    },
+    "domain_randomization": {
+      "enabled": true,
+      "base_mass_scale": [
+        0.95,
+        1.1
+      ],
+      "base_inertia_scale": [
+        0.9,
+        1.1
+      ],
+      "base_com_offset_m": [
+        0.008,
+        0.008
+      ],
+      "base_com_offset_z_m": 0.005,
+      "wheel_friction_scale": [
+        0.85,
+        1.15
+      ],
+      "joint_damping_scale": [
+        0.9,
+        1.1
+      ],
+      "joint_kp_scale": [
+        0.95,
+        1.05
+      ],
+      "joint_kd_scale": [
+        0.95,
+        1.05
+      ],
+      "wheel_torque_scale": [
+        0.95,
+        1.05
+      ],
+      "wheel_speed_gain_scale": [
+        0.95,
+        1.05
+      ],
+      "actuator_delay_steps": [
+        0,
+        0
+      ],
+      "PARAM_NAMES": [
+        "base_mass_scale",
+        "base_inertia_scale",
+        "base_com_x",
+        "base_com_y",
+        "base_com_z",
+        "wheel_friction_scale",
+        "joint_damping_scale",
+        "joint_kp_scale",
+        "joint_kd_scale",
+        "wheel_torque_scale",
+        "wheel_speed_gain_scale",
+        "actuator_delay"
+      ]
+    },
+    "disturbance": {
+      "pushes_enabled": true,
+      "push_interval_steps": [
+        375,
+        750
+      ],
+      "push_duration_steps": [
+        10,
+        20
+      ],
+      "push_force_n": [
+        5.0,
+        15.0
+      ]
+    },
+    "observation_noise": {
+      "enabled": true,
+      "level": 0.5,
+      "ang_vel": 0.04,
+      "heading": 0.01,
+      "gravity": 0.01,
+      "dof_pos": 0.01,
+      "dof_vel": 0.2,
+      "lin_vel": 0.02,
+      "height_measurements": 0.01,
+      "terrain_height_measurements": 0.004,
+      "position": 0.004,
+      "clip_observations": 100.0
+    }
+  },
+  "precision_objective": {
+    "hold_position": 1.0,
+    "hold_position_deadband_m": 0.01,
+    "hold_position_scale_m": 0.05,
+    "hold_heading": 0.5,
+    "hold_heading_scale_rad": 0.05235987755982989,
+    "wheel_target_change": 0.08,
+    "wheel_target_change_scale_rad_s": 2.0,
+    "joint_target_change": 0.03,
+    "joint_target_change_scale_rad": 0.08,
+    "effort": 0.05,
+    "effort_change": 0.025,
+    "saturation": 0.03,
+    "saturation_soft_fraction": 0.8,
+    "saturation_scale_fraction": 0.2,
+    "hold_task_position_scale_m": 0.1,
+    "hold_task_heading_scale_rad": 0.2,
+    "leg_drop_difference": 0.25,
+    "leg_drop_deadband_m": 0.003,
+    "leg_drop_scale_m": 0.015,
+    "leg_differential_velocity": 0.08,
+    "leg_differential_velocity_scale_m_s": 0.2,
+    "stand_vertical_velocity": 0.08,
+    "stand_vertical_velocity_scale_m_s": 0.15,
+    "missing_wheel_support": 0.35,
+    "pitch_sigma_rad": 0.08726646259971647,
+    "roll_sigma_rad": 0.05235987755982989,
+    "pitch_deadband_rad": 0.017453292519943295,
+    "pitch_error_scale_rad": 0.05235987755982989,
+    "pitch_error": 0.8,
+    "wheel_acceleration": 0.02,
+    "wheel_acceleration_scale_rad_s2": 150.0,
+    "leg_length_difference": 1.2,
+    "leg_length_deadband_m": 0.001,
+    "leg_length_scale_m": 0.003,
+    "fore_aft_difference": 0.25,
+    "fore_aft_deadband_m": 0.005,
+    "fore_aft_scale_m": 0.02,
+    "roll_error": 0.6,
+    "roll_deadband_rad": 0.008726646259971648,
+    "roll_error_scale_rad": 0.03490658503988659,
+    "height_shortfall": 1.0,
+    "height_shortfall_deadband_m": 0.003,
+    "height_shortfall_scale_m": 0.01,
+    "vx_error_dense": 1.4,
+    "vx_error_scale_m_s": 0.15,
+    "pitch_rate": 0.08,
+    "pitch_rate_scale_rad_s": 1.0,
+    "vx_coarse_bonus": 1.5,
+    "vx_coarse_sigma_m_s": 0.5,
+    "yaw_error_dense": 0.5,
+    "yaw_error_scale_rad_s": 0.2,
+    "straight_heading": 1.0,
+    "straight_heading_scale_rad": 0.05235987755982989,
+    "motion_vertical_velocity": 0.08,
+    "motion_vertical_velocity_scale_m_s": 0.15,
+    "leg_common_velocity": 0.04,
+    "leg_common_velocity_scale_m_s": 0.2,
+    "tracking_pose_floor": 0.3,
+    "tracking_height_sigma_m": 0.015,
+    "tracking_pitch_sigma_rad": 0.12217304763960307,
+    "tracking_pose_cost_weight": 5.0,
+    "height_error_dense": 0.6,
+    "height_error_scale_m": 0.008,
+    "reversal_command_probability": 0.4,
+    "leg_forward_reach_soft_m": 0.115,
+    "leg_backward_reach_soft_m": 0.27,
+    "leg_reach_scale_m": 0.03,
+    "leg_reach_cost": 0.6,
+    "stop_command_probability": 0.2,
+    "hold_position_cost_cap": 4.0,
+    "reversal_mid_speed_probability": 0.5,
+    "reversal_mid_speed_range_m_s": [
+      0.8,
+      1.2
+    ],
+    "height_command_probability": 0.15,
+    "turn_command_probability": 0.1,
+    "wheel_fore_aft_deadband_m": 0.03,
+    "wheel_fore_aft_scale_m": 0.04,
+    "wheel_fore_aft_alignment": 1.0,
+    "axle_offset_deadband_m": 0.002,
+    "axle_offset_scale_m": 0.01,
+    "axle_alignment": 1.0,
+    "paired_target_deadband_rad": 0.03490658503988659,
+    "paired_target_scale_rad": 0.13962634015954636,
+    "paired_target_alignment": 0.2
+  },
+  "observation_shape": 94,
+  "actor_observation_shape": 38,
+  "actor_frame_shape": 38,
+  "actor_frame_count": 1,
+  "history_stacking": false,
+  "critic_privileged_shape": 56,
+  "actor_blocks": [
+    {
+      "name": "gravity",
+      "width": 3,
+      "scale": 1.0,
+      "source": "IMU 姿态融合 / 重力方向估计"
+    },
+    {
+      "name": "base_ang_vel",
+      "width": 3,
+      "scale": 0.25,
+      "source": "机体陀螺仪角速度"
+    },
+    {
+      "name": "heading_error_sincos",
+      "width": 2,
+      "scale": 1.0,
+      "source": "相对 episode 初始航向的航向估计 sin/cos（当前为 MuJoCo 代理）"
+    },
+    {
+      "name": "base_lin_vel",
+      "width": 3,
+      "scale": 2.0,
+      "source": "IMU、轮速与里程计融合的机体系速度估计（当前为带噪 MuJoCo 代理）"
+    },
+    {
+      "name": "base_height_rel",
+      "width": 1,
+      "scale": 5.0,
+      "source": "相对支撑面的向下测距/高度估计（当前为带噪 MuJoCo 代理）"
+    },
+    {
+      "name": "base_pos_rel",
+      "width": 2,
+      "scale": 1.0,
+      "source": "相对起点的水平里程计估计（当前为带噪 MuJoCo 代理）"
+    },
+    {
+      "name": "terrain_preview",
+      "width": 3,
+      "scale": 5.0,
+      "source": "前向稀疏深度/测距高度（当前为带噪解析地形代理）"
+    },
+    {
+      "name": "leg_joint_pos",
+      "width": 4,
+      "scale": 1.0,
+      "source": "腿关节编码器"
+    },
+    {
+      "name": "leg_joint_vel",
+      "width": 4,
+      "scale": 0.05,
+      "source": "腿关节编码器差分或驱动器速度估计"
+    },
+    {
+      "name": "wheel_joint_vel",
+      "width": 2,
+      "scale": 0.05,
+      "source": "左右轮编码器/电调速度反馈"
+    },
+    {
+      "name": "command",
+      "width": 5,
+      "scale": [
+        2.0,
+        1.0,
+        0.25,
+        5.0,
+        1.0
+      ],
+      "source": "上层速度、高度和跳跃命令"
+    },
+    {
+      "name": "previous_action",
+      "width": 6,
+      "scale": 1.0,
+      "source": "策略上一控制周期动作缓存"
+    }
+  ],
+  "critic_privileged_blocks": [
+    {
+      "name": "base_lin_vel_true",
+      "width": 3,
+      "scale": 2.0,
+      "source": "MuJoCo 机体系线速度真值"
+    },
+    {
+      "name": "base_pos_rel_true",
+      "width": 2,
+      "scale": 1.0,
+      "source": "MuJoCo 相对起点位置真值"
+    },
+    {
+      "name": "leg_length",
+      "width": 4,
+      "scale": 1.0,
+      "source": "MuJoCo 腿部几何及其控制周期差分"
+    },
+    {
+      "name": "wheel_contact_force",
+      "width": 2,
+      "scale": 0.01,
+      "source": "MuJoCo 接触法向力"
+    },
+    {
+      "name": "contact_flag",
+      "width": 4,
+      "scale": 1.0,
+      "source": "MuJoCo 轮/机身接触标签"
+    },
+    {
+      "name": "terrain_scan",
+      "width": 17,
+      "scale": 5.0,
+      "source": "MuJoCo 解析地形高度扫描"
+    },
+    {
+      "name": "dof_acc",
+      "width": 6,
+      "scale": 0.0025,
+      "source": "MuJoCo 主动关节角加速度估计"
+    },
+    {
+      "name": "torques",
+      "width": 6,
+      "scale": 0.05,
+      "source": "MuJoCo 执行器输出力矩"
+    },
+    {
+      "name": "domain_params",
+      "width": 12,
+      "scale": 1.0,
+      "source": "训练 episode 域随机化参数"
+    }
+  ],
+  "observation_scale": {
+    "gravity": 1.0,
+    "base_ang_vel": 0.25,
+    "heading_error_sincos": 1.0,
+    "base_lin_vel": 2.0,
+    "base_lin_vel_true": 2.0,
+    "base_height_rel": 5.0,
+    "base_pos_rel": 1.0,
+    "base_pos_rel_true": 1.0,
+    "terrain_preview": 5.0,
+    "leg_joint_pos": 1.0,
+    "leg_joint_vel": 0.05,
+    "wheel_joint_vel": 0.05,
+    "command": [
+      2.0,
+      1.0,
+      0.25,
+      5.0,
+      1.0
+    ],
+    "previous_action": 1.0,
+    "leg_length": 1.0,
+    "wheel_contact_force": 0.01,
+    "contact_flag": 1.0,
+    "terrain_scan": 5.0,
+    "dof_acc": 0.0025,
+    "torques": 0.05,
+    "domain_params": 1.0
+  },
+  "actor_hidden_simulator_label_leaks": [],
+  "policy_assistance": "none; PPO actions only",
+  "domain_randomization": true,
+  "actor_simulated_sensor_proxies": [
+    "base_lin_vel",
+    "base_height_rel",
+    "base_pos_rel",
+    "terrain_preview"
+  ],
+  "action_shape": 6,
+  "action_blocks": [
+    {
+      "name": "wheel_velocity_left_right",
+      "width": 2,
+      "scale": 48.0
+    },
+    {
+      "name": "joint_circular_position",
+      "width": 4,
+      "scale": 3.141592653589793
+    }
+  ],
+  "stage_config": {
+    "name": "joint_tracking_v16",
+    "continuous_position": true,
+    "stance_geometry": true,
+    "precision_control": true,
+    "rebalanced_control": true,
+    "robust_support": true,
+    "pitch_control": true,
+    "symmetric_support": true,
+    "transition_tracking": true,
+    "straight_tracking": true,
+    "coordinated_tracking": true,
+    "compact_support": true,
+    "responsive_tracking": true,
+    "braking_tracking": true,
+    "switching_tracking": true,
+    "centered_support": true,
+    "aligned_support": true,
+    "simple_reward": false,
+    "simple_pitch_reference": "zero",
+    "simple_axle_cost": false,
+    "simple_reward_profile": "baseline",
+    "recovery_sampling": false,
+    "moving_start_probability": 0.35,
+    "moving_start_speed_range": [
+      0.4,
+      2.0
+    ],
+    "translation_reverse_probability": 0.6,
+    "velocity_band_fractions": [
+      0.0,
+      0.2,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "velocity_band_probabilities": [
+      0.2,
+      0.25,
+      0.25,
+      0.3
+    ],
+    "ppo_gamma": 0.997,
+    "ppo_gae_lambda": 0.97,
+    "wheel_velocity_scale_rad_s": 48.0,
+    "wheel_action_std_init": 0.02,
+    "motor_substep_control": true,
+    "long_command_prob": 0.2,
+    "long_command_hold_steps": [
+      750,
+      1250
+    ],
+    "tracking_upright_weight": 3.0,
+    "tracking_vx_weight": 3.5,
+    "tracking_vx_sigma": 0.2,
+    "tracking_yaw_weight": 2.0,
+    "tracking_height_weight": 2.0,
+    "tracking_termination_weight": 30.0,
+    "zero_command_hold_steps": [
+      500,
+      1000
+    ],
+    "wheel_stagger_soft_m": 0.04,
+    "wheel_offset_soft_m": 0.08,
+    "wheel_stagger_limit_m": 0.15,
+    "wheel_offset_limit_m": 0.2,
+    "stance_invalid_hold_steps": 25,
+    "stance_reset_grace_steps": 50,
+    "command_hold_steps": [
+      375,
+      625
+    ],
+    "vx_range": [
+      -2.0,
+      2.0
+    ],
+    "vy_range": [
+      0.0,
+      0.0
+    ],
+    "yaw_range": [
+      -1.5,
+      1.5
+    ],
+    "base_height_range": [
+      0.22,
+      0.32
+    ],
+    "zero_command_prob": 0.25,
+    "reverse_prob": 0.0,
+    "jump_prob": 0.0,
+    "official_rewards": false,
+    "init_tilt": 0.07,
+    "init_tilt_rate": 0.12,
+    "init_vel": 0.08,
+    "init_height_offset": 0.0,
+    "init_airborne_prob": 0.0,
+    "init_airborne_height": [
+      0.0,
+      0.0
+    ],
+    "reward_groups": [],
+    "tilt_limit": 0.6,
+    "tilt_limit_hold_steps": 3,
+    "terrain": "flat",
+    "episode_steps": 3000
+  },
+  "interface_frozen": true,
+  "note": "观测与动作张量形状在所有 capability 阶段固定；接口版本、MJCF 哈希和执行器参数都相同的 checkpoint 才可直接继承。actor 不接收仿真任务标签；速度、位移、高度和前向地形值仍是带噪仿真代理，部署前需要用传感器状态估计替换并标定。",
+  "total_updates": 6000
+}

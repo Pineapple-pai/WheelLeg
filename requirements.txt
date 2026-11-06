@@ -1,0 +1,11 @@
+# CPU 训练/评估所需（Python 3.10）
+numpy==2.0.2
+scipy==1.15.3
+torch==2.3.1
+mujoco==3.15.0
+gymnasium==0.29.1
+stable-baselines3==2.3.2
+
+# 回放/导出视频
+pillow>=10.0
+imageio[ffmpeg]>=2.37

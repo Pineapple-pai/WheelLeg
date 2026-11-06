@@ -1,0 +1,57 @@
+{
+  "operation": "explicit_cross_model_parameter_initialization",
+  "source_checkpoint": "/home/p/下载/WheelLeg/checkpoints/joint_tracking_pos_v16/checkpoint",
+  "source_model_path": "/home/p/下载/WheelLeg/uz05_修正后(3).xml",
+  "source_model_sha256": "22fc08a5f900ffc20d977c29851618fb0ca03c1d6b01dd2da0f32209ba505c54",
+  "target_model_path": "/home/p/下载/WheelLeg/models/uz05_20261105_armature001/uz05_rl.xml",
+  "target_model_sha256": "2d68efa0826d6d245d66f4abea1ed8fa1acfe4cfc4e2ec5183ccae520366d595",
+  "source_files": {
+    "/home/p/下载/WheelLeg/checkpoints/joint_tracking_pos_v16/checkpoint.zip": "0eba2dd34041d0eb8d029f698e179b3411368691d9aad164ea44ba90c364fb83",
+    "/home/p/下载/WheelLeg/checkpoints/joint_tracking_pos_v16/checkpoint_contract.json": "85cd32084fb033f2b11c331e795435930817176ed4efcf835bba127fe2a20608",
+    "/home/p/下载/WheelLeg/checkpoints/joint_tracking_pos_v16/checkpoint_vecnormalize.pkl": "770239f30cb8d372904dcd45fa93528bd13194689cbe1df547629fd020d139f9"
+  },
+  "source_timesteps": 16384000,
+  "new_plant_training_transitions": 0,
+  "source_policy_sha256": "4f998ba2fe759c98f2532540ed63bc92cab57a28c92718014e24ff56a61b956d",
+  "optimizer_sha256": "9b84d549f4e29399128c145e62552584c7195e4c5f9960613c423aa6a0e6de23",
+  "reward_rms_sha256": "8b08a41e1758a5a8504db83579da54d270f2274a9f9d80930307702d7c88d86d",
+  "retained": [
+    "Actor",
+    "Critic",
+    "Adam moments and counters",
+    "six action stds",
+    "reward RMS"
+  ],
+  "restarted": [
+    "target environment states and RNG",
+    "rollout buffer",
+    "target-plant transition counter"
+  ],
+  "not_claimed": [
+    "source trained on target plant",
+    "physical equivalence",
+    "post-transfer success"
+  ],
+  "source_stage": "joint_tracking_v16",
+  "target_stage": "joint_tracking_startup",
+  "target_sampler": "startup_balanced",
+  "interface_and_objective_keys_checked": [
+    "contract_version",
+    "actuator_config",
+    "observation_reference",
+    "observation_shape",
+    "actor_observation_shape",
+    "critic_privileged_shape",
+    "action_shape",
+    "actor_blocks",
+    "critic_privileged_blocks",
+    "observation_scale",
+    "action_blocks",
+    "precision_objective"
+  ],
+  "output_files": {
+    ".zip": "d4fd56ecdbdfb20cd83817cdc852993bafb99129b73567ee026dbfc7caa6b991",
+    "_contract.json": "157404eefb17876b9266b21f0a4d2dcfc1b4893f90f7d0d569cb8f508dae5dc2",
+    "_vecnormalize.pkl": "8d0e37c544051b016ce60a6d378bcc33ddf34463213239fde8a46f87199c7e18"
+  }
+}
