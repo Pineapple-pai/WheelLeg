@@ -49,6 +49,7 @@ class WheelEscController:
     """速度指令 → 电调速度环 → 期望电流（安培）。"""
 
     params: WheelEscParams = field(default_factory=WheelEscParams)
+    conditional_integration: bool = False
     integral: np.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
@@ -62,10 +63,21 @@ class WheelEscController:
         target = np.clip(target, -self.params.velocity_limit, self.params.velocity_limit)
         error = np.clip(target - actual, -self.params.speed_error_limit,
                         self.params.speed_error_limit)
-        self.integral = np.clip(
+        proposal = np.clip(
             self.integral + error * dt, -self.params.integral_limit_a,
             self.params.integral_limit_a,
         )
+        if self.conditional_integration and self.params.speed_ki_a_per_rad_s2:
+            # Freeze only integration that drives an already saturated output
+            # farther outward. Opposite errors must still unwind stored current.
+            proposed_demand = (self.params.speed_kp_a_per_rad_s * error
+                + self.params.speed_ki_a_per_rad_s2 * proposal)
+            limit = self.params.current_limit_a
+            allowed = ((np.abs(proposed_demand) <= limit)
+                | ((proposed_demand > limit) & (error < 0.))
+                | ((proposed_demand < -limit) & (error > 0.)))
+            proposal = np.where(allowed, proposal, self.integral)
+        self.integral = proposal
         demand = self.params.speed_kp_a_per_rad_s * error
         if self.params.speed_ki_a_per_rad_s2:
             demand = demand + self.params.speed_ki_a_per_rad_s2 * self.integral
@@ -92,6 +104,8 @@ class ActuatorBank:
 
     continuous_position: bool = False
     wheel_velocity_scale_rad_s: float = JOINT_TRACKING_ACTION_SPEC[0][2]
+    joint_target_lpf_hz: float = 0.0
+    joint_target_slew_rad_s: float = 0.0
 
     # 最近一步的诊断量
     diagnostics: dict = field(default_factory=dict, init=False)
@@ -99,6 +113,7 @@ class ActuatorBank:
     def reset(self) -> None:
         self.wheel.reset()
         self._wheel_target_filtered = None
+        self._joint_target_filtered = None
         self.diagnostics = {}
 
     # ------------------------------------------------------------------
@@ -134,6 +149,23 @@ class ActuatorBank:
                 state["nominal_joint_pos"]
                 + np.asarray(action[2:6], dtype=np.float64) * POS_ACTION_SCALE
             )
+        q_target_raw = q_target.copy()
+        if self.joint_target_lpf_hz > 0. or self.joint_target_slew_rad_s > 0.:
+            alpha = (1.-np.exp(-2.*np.pi*self.joint_target_lpf_hz*dt)
+                     if self.joint_target_lpf_hz > 0. else 1.)
+            prev = getattr(self, '_joint_target_filtered', None)
+            if prev is None:
+                prev = np.asarray(state['joint_pos'],dtype=float).copy()
+            # Filter on the circle, optionally clamp slew rate, then lift to nearest turn.
+            delta = np.arctan2(np.sin(q_target_raw-prev),np.cos(q_target_raw-prev))
+            step = alpha*delta
+            if self.joint_target_slew_rad_s > 0.:
+                max_step = self.joint_target_slew_rad_s*dt
+                step = np.clip(step, -max_step, max_step)
+            filtered = prev + step
+            self._joint_target_filtered = filtered.copy()
+            q = np.asarray(state['joint_pos'],dtype=float)
+            q_target = q + np.arctan2(np.sin(filtered-q),np.cos(filtered-q))
         qd_target = np.zeros(4, dtype=np.float64)
         leg_torque_demand = (self.joint.params.kp * (q_target - state["joint_pos"])
                              + self.joint.params.kd * (qd_target - state["joint_vel"]))
@@ -177,16 +209,21 @@ class ActuatorBank:
             "wheel_torque_left": float(wheel_torque[0]),
             "wheel_torque_right": float(wheel_torque[1]),
             "joint_target": q_target.copy(),
+            "joint_target_raw": q_target_raw.copy(),
             "leg_torque_abs_mean": float(np.abs(leg_torque).mean()),
         }
         return {
             "joint_target": q_target.copy(),
+            "joint_target_raw": q_target_raw.copy(),
+            "wheel_target_raw": wheel_target_raw.copy(),
             "leg_torque_demand": leg_torque_demand,
             "leg_ctrl": leg_torque,
             "wheel_ctrl": self.wheel.motor_command(wheel_torque),
             "leg_torque": leg_torque,
             "wheel_torque": wheel_torque,
             "wheel_current": total_current,
+            "wheel_integral_current": (self.wheel.params.speed_ki_a_per_rad_s2
+                                       * self.wheel.integral.copy()),
             "wheel_target": wheel_target,
         }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch.nn as nn
+import torch
 from stable_baselines3.common.policies import ActorCriticPolicy
 
 
@@ -55,3 +56,12 @@ class AsymmetricActorCriticPolicy(ActorCriticPolicy):
         self.mlp_extractor = AsymmetricMlpExtractor(
             self._actor_dim, self.features_dim, self.net_arch, self.activation_fn
         )
+
+    def forward(self, obs, deterministic=False):
+        actions, values, log_prob = super().forward(obs, deterministic)
+        # Training-only exogenous context. The rollout buffer removes this
+        # known translation before PPO evaluates the Gaussian likelihood.
+        bias = getattr(self, '_exploration_bias', None)
+        if bias is not None and not deterministic:
+            actions = actions + torch.as_tensor(bias, device=actions.device, dtype=actions.dtype)
+        return actions, values, log_prob

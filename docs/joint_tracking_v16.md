@@ -89,13 +89,15 @@ v15阶段和奖励保留，可继续复现旧模型。更强同轴目标及倾�
 
 ## 验证与续训
 
+> **2026-11-19 清理说明**：本节及后文命令中的 `scripts/train_joint_transfer.sh`、`scripts/train_joint_phased.sh`、`scripts/eval_joint_tracking.py` 已随旧脚本清理移除，命令仅作历史记录保留。训练统一入口为 `scripts/train_uz05.py`（用 `--stage` 选阶段、`--initialize-from` 指定起始 checkpoint，例如 `--initialize-from checkpoints/standup160_v14_leg_rise/checkpoint.zip --preserve-action-std`）；评估用 `scripts/eval_joint_tracking_transitions.py`。
+
 92项测试通过，包括正pitch前倾符号、质心方向、空间变换不变性、
 平行但不共线的轮轴、周期目标差、转向下目标独立性和v15相同动作下的物理轨迹回归。
 从v15继承的10次更新（40960步）`joint_tracking_pos_v16_smoke`完成，正常写出模型及归一化量。
 短训仍有倾角、轮位和触地终止，仅验证流程；完整v16尚未启动。
 
 ```bash
-bash scripts/train_joint_quiet_v23.sh \
+bash scripts/train_joint_transfer.sh \
   --stage joint_tracking_v16 --version joint_tracking_pos_v16 \
   --checkpoint checkpoints/joint_tracking_pos_v15/checkpoint \
   --reset-vecnormalize --preserve-action-std \
@@ -122,3 +124,106 @@ checkpoints/joint_tracking_pos_v16/checkpoint --episodes-per-case 5 --duration 2
 各结果需更换种子重复；默认只有20000，不能当作统计成功率。
 优先比较存活、轮轴偏移、车身与质心倾角误差、共同摆腿幅度/持续时间，
 同时检查关节目标/实际角差、真实腿长、T90、±0.05m/s稳定时间和停车漂移。
+
+## 独立贴地起身诊断
+
+本节从随机权重验证单项起身任务；保留现有模型能力的训练使用下一节的联合分支。
+
+独立阶段 `joint_tracking_phase_standup` 使用原物理与六维动作接口，
+全部回合从机身底部及双轮同时触地的闭链一致姿态开始（机身高度约 0.109 m），
+保持 `[vx, vy, yaw, height, jump]=[0,0,0,.27,0]`。
+reset 内先推进 1 秒仿真：关节用现有 PD 保持初始角，轮速目标为零，接触与重力正常生效。
+此时不调用策略、不生成 PPO transition；等待完成后返回真实观测并清空执行器历史。
+策略接管后全部动作来自 PPO，起身计时从接管开始，等待不占奖励、回合步数或起身宽限。
+贴地初态有最多 3 秒的机身接触宽限；达到目标高度附近并脱离机身支撑后，
+立即恢复接触终止，3 秒未起身则终止。该标志只改变训练终止逻辑，不给策略额外观测或动作。
+高度奖励沿用恢复目标，只把尺度扩到 0.20 m，避免初始约 0.161 m 高度误差落入零梯度区。
+不添加起身轨迹或教师；初始保持仅在 reset 准备阶段使用。此姿态仅验证了当前 MJCF 的几何，不代表实物硬限位已验证。
+
+从随机权重训练，不覆盖旧模型；更新次数是实验预算，不是收敛保证：
+
+```bash
+SOURCE= PHASE=standup VERSION="standup_ground_s0_$(date +%Y%m%d_%H%M%S)" \
+  bash scripts/train_joint_phased.sh --updates 1000 --save-interval 100 --seed 0
+```
+
+训练后使用 `scripts/diagnose_replay_transitions.py CHECKPOINT --profiles stand --standup ground`
+或 `--standup standing`，并指定独立 `--output`、`--seeds 62000 62001 62002 --no-plots`。
+
+台阶阶段做平移能力保留筛查时，可用 `--flat-terrain` 只把物理地形换成平地，保持检查点的观测历史、动作和归一化接口。对 `forward_04`，每个种子必须跑满 24 s，且末 5 s 中至少 95% 的速度样本落在正向目标的 ±5% 内；检查 `summary.json` 的 `positive_translation_gate_pass`，所有种子通过后才保留该检查点：
+
+```bash
+conda run --no-capture-output -n wheelleg-train python scripts/diagnose_replay_transitions.py \
+  CHECKPOINT --output diagnostics/translation_retention \
+  --profiles forward_04 --seeds 62000 62001 62002 --workers 1 --no-plots --flat-terrain
+```
+分别在名义域和 `--domain-randomization` 下验收。`standup.pass_standup` 要求完整回合、
+贴地起步 3 秒内连续 0.2 秒满足站立条件，以及最后 5 秒至少 95% 同时满足：
+高度误差 ≤1 cm、速度 ≤0.02 m/s、偏航角速度 ≤0.05 rad/s、roll/pitch ≤8°、
+双轮支撑且机身不触地。普通站姿初态单独检查站立保持。
+通过起身验收不代表保留全速度/转向能力。
+回放使用 `scripts/replay_joint_tracking.py --checkpoint CHECKPOINT --case stand --body-ground-start`。
+
+## 台阶连续前进训练
+
+台阶任务保持整回合正向速度命令（0.2–0.6 m/s），训练单个 0.15 m 高台阶；actor 继续只用本体观测和四帧历史。15 cm 使用独立阶段 `joint_tracking_phase_motion_refine_stairs_memory4_15cm`，历史 20 cm 阶段和检查点保持原样。目标仍是速度跟踪与前向位移，不指定收腿动作或接触顺序。上一版只在二值顶面接触时给势能进展，500 次更新的检查点没有触发过该项。本轮改为连续轮心势能：轮心接近立面后，轮心抬高和朝踏面移动都会增加势能；通过台阶远沿后，水平进度保持，正常下降不产生回退势能。持续轮/底盘接触超过 0.35 s 且速度低于命令一半时保留失速代价。势能和失速项使用仿真几何/接触，仅作为训练奖励，不增加 actor 观测或规定关节动作。相比原 `stairs_memory4`，降低关节速度、动作平滑、腿长差和轮位差惩罚，并放宽倾角与轮位终止边界；机身落地、执行器/关节物理限位和高度终止仍保留。
+
+从已通过平地正向速度筛选的 `jointtarget_smooth160` 初始化。该迁移保留 actor/critic 权重和动作标准差，使用新 Adam 与奖励归一化统计。奖励定义变更后重新起优化器和奖励归一化，避免把旧奖励尺度的状态带入新目标。先训练 500 次更新，每 100 次保留检查点；这只是实验预算，不代表台阶能力已通过：
+
+```bash
+VERSION="stairs15_wheelheight_s0_$(date +%Y%m%d_%H%M%S)"
+conda run --no-capture-output -n wheelleg-train python -u scripts/train_uz05.py \
+  --stage joint_tracking_phase_motion_refine_stairs_memory4_15cm \
+  --command-sampling original \
+  --initialize-from checkpoints/jointtarget_smooth160_s0_20261116/checkpoint \
+  --preserve-action-std --updates 500 --rollout-steps 512 --batch-size 512 \
+  --num-envs 8 --vec-env subproc --device cpu \
+  --learning-rate 0.00002 --disable-adaptive-lr --entropy-coef 0.0005 \
+  --save-interval 100 --version "$VERSION" --seed 0
+```
+
+对每个 100 次更新的检查点分别运行台阶固定速度评估和无障碍平地保留门槛。台阶评估覆盖本次默认回放的 0.3 m/s（seed 20000）以及 0.4 m/s 多种子；平地评估加 `--flat-terrain`。只有轮子顶面支撑/越障、越障后速度恢复，且所有种子的平地正向跟踪硬门槛仍通过，才保留该检查点：
+
+```bash
+CHECKPOINT="checkpoints/$VERSION/checkpoint_iter_100"
+conda run --no-capture-output -n wheelleg-train python scripts/diagnose_replay_transitions.py \
+  "$CHECKPOINT" --output "diagnostics/${VERSION}_stairs03_iter100" \
+  --profiles stairs_forward_03 --seeds 20000 --workers 1 --no-plots
+conda run --no-capture-output -n wheelleg-train python scripts/diagnose_replay_transitions.py \
+  "$CHECKPOINT" --output "diagnostics/${VERSION}_stairs_iter100" \
+  --profiles stairs_forward_04 --seeds 62000 62001 62002 --workers 1 --no-plots
+conda run --no-capture-output -n wheelleg-train python scripts/diagnose_replay_transitions.py \
+  "$CHECKPOINT" --output "diagnostics/${VERSION}_flat_iter100" \
+  --profiles forward_04 --seeds 62000 62001 62002 --workers 1 --no-plots --flat-terrain
+```
+台阶报告中的 `stair_traversal.traversal_pass` 要求回合跑满、机身前进超过台阶末端至少一个轮半径、双轮曾同时获得台面支撑，且末 5 秒速度门槛通过；`positive_translation_gate_pass` 仍是独立平地保留条件。
+
+## 原模型增加贴地起身能力
+
+`REFINE_TARGET=standup160` 必须从 `joint_tracking_phase_motion_refine_jointtarget160`
+继承，或从同一联合阶段续训。actor 44 维、critic 特权量 56 维、总观测 100 维和动作 6 维均不变；
+命令范围仍为 vx ±1.6 m/s、yaw ±0.75 rad/s、height 0.24–0.30 m。
+继承全部网络权重及动作标准差；首次进入联合阶段重建 Adam 和奖励 RMS，同阶段续训保留它们。
+
+默认 `STANDUP_SAMPLING=frames`：并行环境数须为 4 的倍数，rank%4==0 的环境采集贴地任务，
+其余环境遍历原 `phased_motion_height160` 完整循环。8 个环境仍为原来的采样维度，
+其中 2 个固定贡献起身帧、6 个贡献原任务帧，每个 rollout 帧比例固定为 25%/75%。
+短起身回合自动重置后仍采集起身，不会被 24 秒的普通回合稀释。
+旧 `STANDUP_SAMPLING=episodes` 保留每五次 reset 一次贴地的分布用于复现；
+已完成的 1000 次更新中，其起身实际仅占约 0.30% 训练帧，贴地评估 0/6 通过，不应继续作为默认配置。
+贴地回合 0–6 秒保持零速度和 0.27 m 高度；仍须在 3 秒内站起。
+6 秒后轮换站立、高度变化、正反平移、左右旋转和四象限融合运动，20 秒停车。
+原奖励权重不变；仅贴地回合把高度进展势函数上限由 2 扩到 6，
+使约 0.161 m 的初始高度误差有梯度。普通回合的奖励与物理执行保持原样。
+没有教师、起身轨迹、残差或部署时辅助控制。
+
+```bash
+PHASE=motion_refine REFINE_TARGET=standup160 SPEED_MAX=1.6 \
+SOURCE=checkpoints/jointtarget_smooth160_s0_20261116/checkpoint \
+VERSION="joint_standup160_s0_$(date +%Y%m%d_%H%M%S)" \
+  bash scripts/train_joint_phased.sh --updates 1000 --save-interval 100 --seed 0
+```
+
+默认训练后在名义和随机化物理域、三个固定种子下分别运行原运动门槛、真实高度命令门槛、
+强制贴地站起和普通初态站立保持。原能力评估强制使用普通初态，贴地任务单独计分。
+门槛未通过时保留结果并返回失败；运行完成或单项起身通过均不表示整体策略可替换原模型。

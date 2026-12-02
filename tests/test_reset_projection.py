@@ -14,9 +14,87 @@ from uz05.env import UZ05Env
 from uz05.spec import env_params_for_stage
 from uz05.reset_projection import ProjectionError
 from uz05 import model as model_module
+from dataclasses import replace
+from uz05.command_sampling import SamplingEnv
 
 
 class ResetProjectionTests(unittest.TestCase):
+    def test_ground_hold_precedes_policy_and_episode_clock(self):
+        e = SamplingEnv('joint_tracking_phase_standup', command_sampling='phased_standup')
+        try:
+            for domain in (False, True):
+                e.params.domain_randomization.enabled = domain
+                for seed in (0, 1, 2):
+                    with patch.object(e, 'step', side_effect=AssertionError('policy step during reset')):
+                        obs, info = e.reset(seed=seed)
+                    self.assertTrue(info['body_ground_start'])
+                    self.assertAlmostEqual(info['reset_support_hold_s'], 1.)
+                    self.assertAlmostEqual(e.sim.data.time, 1.)
+                    self.assertEqual(e.steps, 0)
+                    self.assertTrue(np.isfinite(obs).all())
+                    self.assertLess(abs(e.sim.base_pos[2] - .109), .005)
+                    self.assertLess(e.sim.reset_projector.errors(e.sim.data).max(), 1e-4)
+                    np.testing.assert_array_equal(e.previous_action, np.zeros(6))
+                    self.assertFalse(e._termination()[0])
+                    e.step(np.zeros(6))
+                    self.assertEqual(e.steps, 1)
+        finally:
+            e.close()
+
+    def test_ground_start_closes_without_penetration_and_holds_stand_command(self):
+        e = SamplingEnv('joint_tracking_phase_standup', command_sampling='phased_standup')
+        try:
+            e.stage = replace(e.stage, init_body_ground_probability=1., reset_support_hold_s=0.)
+            ground = mujoco.mj_name2id(e.sim.model, mujoco.mjtObj.mjOBJ_GEOM, 'ground')
+            for domain in (False, True):
+                e.params.domain_randomization.enabled = domain
+                for seed in (0, 1, 2):
+                    obs, info = e.reset(seed=seed)
+                    self.assertTrue(info['body_ground_start'])
+                    self.assertTrue(np.isfinite(obs).all())
+                    self.assertLess(e.sim.reset_projector.errors(e.sim.data).max(), 1e-8)
+                    self.assertLess(abs(e.sim.base_pos[2] - .109), 1e-5)
+                    for geom in (*e.sim.wheel_geoms, e.sim.body_geoms[0]):
+                        self.assertLess(abs(mujoco.mj_geomDistance(
+                            e.sim.model, e.sim.data, geom, ground, 1., np.zeros(6))), 1e-5)
+                    self.assertTrue(all(c.dist >= -1e-5 for c in e.sim.data.contact))
+                    e._sample_command()
+                    np.testing.assert_array_equal(e.command, [0.,0.,0.,.27,0.])
+                    self.assertGreater(e.command_steps_left, e.stage.episode_steps)
+        finally:
+            e.close()
+
+    def test_ground_contact_grace_expires_and_cannot_return_after_standing(self):
+        e = SamplingEnv('joint_tracking_phase_standup', command_sampling='phased_standup')
+        try:
+            e.stage = replace(e.stage, init_body_ground_probability=1.)
+            e.reset(seed=0)
+            with patch.object(e.sim, 'contact_state', return_value=(np.zeros(2),np.ones(2),1.,0.)):
+                e.steps = round(2.9/e.params.control_dt)
+                for _ in range(4):
+                    self.assertFalse(e._termination()[0])
+                e.steps = round(3./e.params.control_dt)
+                self.assertIn('standup_timeout', e._termination()[2])
+            e.steps = 10
+            e.sim.data.qpos[2] = .27
+            with patch.object(e.sim, 'contact_state', return_value=(np.zeros(2),np.ones(2),0.,0.)):
+                e._termination()
+            self.assertTrue(e._standup_complete)
+            e.sim.data.qpos[2] = .109
+            with patch.object(e.sim, 'contact_state', return_value=(np.zeros(2),np.ones(2),1.,0.)):
+                for _ in range(3):
+                    result = e._termination()
+                self.assertIn('body_contact', result[2])
+            e.stage = replace(e.stage, init_body_ground_probability=0.)
+            e.reset(seed=0)
+            self.assertFalse(e._body_ground_start)
+            with patch.object(e.sim, 'contact_state', return_value=(np.zeros(2),np.ones(2),1.,0.)):
+                for _ in range(3):
+                    result = e._termination()
+                self.assertIn('body_contact', result[2])
+        finally:
+            e.close()
+
     @classmethod
     def setUpClass(cls):
         p = env_params_for_stage('joint_tracking_v16')

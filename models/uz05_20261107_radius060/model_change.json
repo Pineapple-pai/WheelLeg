@@ -1,0 +1,12 @@
+{
+  "source_model": "models/uz05_20261105_armature001/uz05_rl.xml",
+  "source_sha256": "2d68efa0826d6d245d66f4abea1ed8fa1acfe4cfc4e2ec5183ccae520366d595",
+  "model_sha256": "6ac0f917e76c64519043c0e4bf50ee778c15abc998e200a82296e683adcea3c3",
+  "physical_change": "Left/right wheel collision cylinder radius 0.055 -> 0.060 m; half-width remains 0.0125 m.",
+  "visual_change": "Wheel STL radial extent is 60 mm; mesh scale restored to 0.001 on all axes.",
+  "wheel_radius_m": 0.06,
+  "wheel_width_m": 0.025,
+  "shared_mesh_dir": "../uz05_20261104/meshes/stl",
+  "basis": "User-confirmed actual wheel radius: 60 mm.",
+  "retained": "Wheel mass, explicit inertia, armature, friction and all other plant parameters."
+}

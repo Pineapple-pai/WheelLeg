@@ -10,6 +10,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from align_observation import (
     ACTOR_OBS_BLOCKS,
+    board_a_observations,
+    bind_checkpoint,
     assemble,
     build_actor_blocks,
     load_hardware_csv,
@@ -86,6 +88,7 @@ class AlignObservationTests(unittest.TestCase):
             grid, resampled = resample_to_control(columns, 0.008)
             blocks, provenance = build_actor_blocks(0.008, resampled)
             obs = assemble(blocks)
+        np.testing.assert_allclose(blocks["base_lin_vel"][:, 0], 0.6)
         self.assertEqual(obs.shape[1], 38)
         self.assertEqual(obs.shape[0], grid.size)
         self.assertEqual({name for name, _ in ACTOR_OBS_BLOCKS}, set(blocks))
@@ -116,6 +119,107 @@ class AlignObservationTests(unittest.TestCase):
         self.assertEqual(provenance["previous_action"], "measured")
         np.testing.assert_allclose(blocks["command"][:, 0], 1.0)
         np.testing.assert_allclose(blocks["previous_action"][:, 5], 0.1)
+
+    @staticmethod
+    def board_columns():
+        # 100 Hz input, with the same raw wire layout as real_pc_bridge.
+        n = 21
+        columns = {name: np.zeros(n) for name in (
+            "host_monotonic", "seq", "status", "quat_x", "quat_y", "quat_z", "quat_w",
+            "gyro_x", "gyro_y", "gyro_z", "base_vx", "wheel_left", "wheel_right",
+            *[f"q{i}" for i in range(4)], *[f"qd{i}" for i in range(4)])}
+        columns["host_monotonic"] = 10. + np.arange(n)*.01
+        columns["seq"] = (65530 + np.arange(n)) % 65536
+        columns["status"][:] = 0x8F
+        columns["quat_w"][:] = 1.
+        columns["gyro_y"][:] = .4
+        columns["base_vx"][:] = .2
+        return columns
+
+    def test_board_actor_scaling_matches_training_encoder(self):
+        from uz05.observations import ObservationEncoder
+        from uz05.spec import ObservationNoise, OBS_BLOCKS
+        # Use the actual shared encoder with noise disabled for the reference.
+        columns = self.board_columns()
+        result = board_a_observations(columns)
+        self.assertEqual(result["obs"].shape[1], 38)
+        np.testing.assert_allclose(result["obs"][:, :3], np.tile([0, 0, -1.], (len(result["obs"]), 1)))
+        np.testing.assert_allclose(result["obs"][:, 3:6], np.tile([0, -.1, 0], (len(result["obs"]), 1)))
+        np.testing.assert_allclose(result["obs"][:, 6:8], np.tile([0, 1], (len(result["obs"]), 1)))
+        np.testing.assert_allclose(result["obs"][:, 8], .4)
+        self.assertTrue(np.isnan(result["obs"][:, 9:]).all())
+        self.assertFalse(result["ready"].any())
+        np.testing.assert_array_equal(result["segment_id"], 0)
+        # Missing values are filled only in this synthetic encoder reference;
+        # exported hardware observations keep NaN and valid=False.
+        values = {name: np.zeros(width) for name, width in OBS_BLOCKS}
+        cursor = 0
+        for name, width in ACTOR_OBS_BLOCKS:
+            values[name] = np.nan_to_num(result["raw"][0, cursor:cursor+width])
+            cursor += width
+        encoder = ObservationEncoder(ObservationNoise(), 100.)
+        encoder.noise = {name: 0. for name in encoder.noise}
+        encoded, _, _ = encoder.encode(values, np.random.default_rng(0))
+        np.testing.assert_array_equal(result["obs"][0, :9], encoded[:9])
+
+    def test_board_causal_hold_stale_offline_and_heading_sign(self):
+        columns = self.board_columns()
+        # Wire yaw equals corrected yaw. No negation of env yaw-reference error.
+        angle = np.linspace(0., .2, 21)
+        columns["quat_z"] = np.sin(angle/2)
+        columns["quat_w"] = np.cos(angle/2)
+        columns["seq"][10:] += 1  # discontinuity resets the diagnostic heading anchor
+        columns["status"][15] = 0x80
+        result = board_a_observations(columns, dt=.008)
+        self.assertTrue(np.all(columns["host_monotonic"][result["source_index"]]-10. <= result["t_s"]+1e-12))
+        first_held = result["source_index"] == 0
+        np.testing.assert_allclose(result["raw"][first_held, 6], 0.)
+        self.assertGreater(result["raw"][3, 6], 0.)
+        reset = result["source_index"] == 10
+        np.testing.assert_allclose(result["raw"][reset, 6], 0.)
+        offline = result["source_index"] == 15
+        self.assertFalse(result["valid"][offline].any())
+        columns["host_monotonic"][10:] += .10
+        result = board_a_observations(columns)
+        stale = result["arrival_age_s"] > .03
+        self.assertTrue(stale.any())
+        self.assertFalse(result["valid"][stale].any())
+        for dt in (0., -1., float('nan')):
+            with self.assertRaises(ValueError):
+                board_a_observations(columns, dt=dt)
+
+    def test_checkpoint_binding_preserves_missing_and_rejects_normalization(self):
+        import json, pickle, zipfile
+        from types import SimpleNamespace
+        from align_observation import OBS_SCALE
+        result = board_a_observations(self.board_columns())
+        layout, cursor = [], 0
+        for name, width in ACTOR_OBS_BLOCKS:
+            layout.append(dict(name=name, start=cursor, stop=cursor+width,
+                               scale=OBS_SCALE[name], provenance="diagnostic"))
+            cursor += width
+        metadata = dict(layout=layout, dt=.008, clip=100.)
+        contract = dict(actor_blocks=[dict(name=n, width=w, scale=OBS_SCALE[n]) for n,w in ACTOR_OBS_BLOCKS]
+                        + [dict(name="coordination_reference", width=6, scale=1.)],
+                        actor_observation_shape=44, observation_shape=100,
+                        contract_version="test", stage="test", observation_reference="test", stage_config={},
+                        actuator_config={"control_dt_s":.008},
+                        environment_config={"observation_noise":{"clip_observations":100.}})
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)/"checkpoint"
+            Path(str(prefix)+"_contract.json").write_text(json.dumps(contract))
+            with zipfile.ZipFile(str(prefix)+".zip", "w") as z:
+                z.writestr("data", json.dumps({"observation_space":{"_shape":[100]}}))
+            file = Path(str(prefix)+"_vecnormalize.pkl")
+            file.write_bytes(pickle.dumps(SimpleNamespace(norm_obs=False, norm_reward=True)))
+            bind_checkpoint(result, metadata, prefix)
+            self.assertEqual(result["obs"].shape[1],44)
+            self.assertTrue(np.isnan(result["obs"][:,38:]).all())
+            self.assertFalse(result["ready"].any())
+            self.assertFalse(metadata["vecnormalize"]["norm_obs"])
+            file.write_bytes(pickle.dumps(SimpleNamespace(norm_obs=True)))
+            with self.assertRaises(ValueError):
+                bind_checkpoint(result, metadata, prefix)
 
     def test_resample_uses_relative_time(self):
         with tempfile.TemporaryDirectory() as tmp:

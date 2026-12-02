@@ -13,8 +13,10 @@ import argparse
 import hashlib
 import json
 import os
+import random
+import subprocess
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections import deque
 from pathlib import Path
 
@@ -36,12 +38,25 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMoni
 
 from uz05.env import UZ05Env
 from uz05.policy import AsymmetricActorCriticPolicy
+from uz05.ppo import SensorConsistentPPO, mirror_symmetry_contract, training_objective_contract
 from uz05.command_sampling import SAMPLING_NAMES, STARTUP_STAGES, STARTUP_SAMPLERS, sampling_contract
 from uz05.spec import (
     ACTION_DIM, ACTION_SPEC, JOINT_TRACKING_ACTION_SPEC, ACTOR_FRAME_DIM, ACTOR_OBS_BLOCKS, ACTOR_OBS_DIM,
     CAPABILITY_ORDER, OBS_DIM, OBS_SCALE, OBS_SOURCE, PRIV_OBS_BLOCKS, PRIV_OBS_DIM,
-    EnvParams, MODEL_XML, REPO_ROOT, STAGE_BY_NAME, STAGES, precision_rewards_for_stage, env_params_for_stage, action_spec_for_stage,
+    EnvParams, MODEL_XML, REPO_ROOT, STAGE_BY_NAME, STAGES, MOTION_REFINE_STAGES, STANDUP160_STAGES, precision_rewards_for_stage, env_params_for_stage, action_spec_for_stage,
+    StandupHeightRefinementRewards, StandupHeightYawRefinementRewards, StandupHeightYawStabilityRewards,
+    StandupLegRiseRewards, StandupHeightPrecisionRiseRewards, StandupMotionTransientRewards,
+    StandupMotionTransientSpeedTailRewards, StandupSteadyStraightRewards, StandupFastResponseRewards,
+    StandupTerrainAdaptiveRewards, StandupTerrainAdaptiveTightRewards,
+    StandupTerrainAdaptiveStrictPitchRewards, StandupStairsBlindRewards,
+    StandupStairs20cmCleanRewards, StandupStairs20cmSmoothRewards,
+    StandupStairs20cmUltraSmoothRewards, StandupStairs20cmSoftRewards,
+    StandupStairs20cmSoftBalancedRewards, StandupStairs20cmSlewRewards,
+    StandupStairs20cmAllInOneRewards, StandupStairs20cmAllInOneSharpRewards,
+    StandupForwardSpeedRewards, StandupReverseHeightRewards,
 )
+
+from uz05.spec import coordination_observable, actor_frame_observation_dim, actor_observation_dim, observation_dim, measured_coordination, interface_version
 
 CONTRACT_VERSION = "uz05_iface_v5"
 
@@ -51,15 +66,170 @@ def model_xml_sha256() -> str:
     return hashlib.sha256(MODEL_XML.read_bytes()).hexdigest()
 
 
+def filter_only_compatible(source, target):
+    """Allow only target LPF/slew-rate settings to differ, never drive gains or plant data."""
+    def strip(value):
+        value=json.loads(json.dumps(value))
+        value.pop('joint_target_lpf_hz',None)
+        value.pop('joint_target_slew_rad_s',None)
+        value.get('wheel',{}).pop('target_lpf_hz',None)
+        return value
+    return isinstance(source,dict) and isinstance(target,dict) and strip(source)==strip(target)
+
+
+def stair_antiwindup_migration(source, target):
+    """Explicit weight-only anti-windup migration; never permit gains/limits/model changes."""
+    prefix = 'joint_tracking_phase_motion_refine_stairs_memory4_3cm_'
+    allowed_pairs = (
+        (prefix+'progress', prefix+'antiwindup'),
+        (MOTION_REFINE_STAGES['standup160'], MOTION_REFINE_STAGES['standup160_memory8']),
+    )
+    if (source.get('stage'), target.get('stage')) not in allowed_pairs:
+        return False
+    old = source.get('actuator_config', {})
+    new = dict(target.get('actuator_config', {}))
+    mode = new.pop('wheel_integrator_mode', None)
+    return (mode == 'conditional_integration_v1' and old == new
+            and source.get('model_xml_sha256') == target.get('model_xml_sha256'))
+
+
+def initialize_policy_weights(model, source, target_contract, allow_target_filter_change=False, preserve_action_std=False, adapt_wheel_torque_model=False):
+    """Copy compatible networks with fresh Adam/RMS; optionally retain learned std."""
+    source = Path(source).expanduser().resolve()
+    if source.suffix == '.zip':
+        source = source.with_suffix('')
+    files = [Path(str(source) + suffix) for suffix in ('.zip', '_contract.json')]
+    protected = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    contract = json.loads(files[1].read_text())
+    audited = {hashlib.sha256(p.read_bytes()).hexdigest()
+               for p in (REPO_ROOT / 'models').glob('*/uz05_rl.xml')}
+    if contract.get('model_xml_sha256') not in audited:
+        raise ValueError('Initialization source must bind an audited local model')
+    keys = ('contract_version', 'actuator_config', 'observation_reference',
+            'observation_shape', 'actor_observation_shape', 'critic_privileged_shape',
+            'action_shape', 'actor_blocks', 'critic_privileged_blocks',
+            'observation_scale', 'action_blocks')
+    hold_adapter=(contract.get('stage')=='joint_tracking_phase_pose_repair' and
+                  target_contract.get('stage')=='joint_tracking_phase_pose_control')
+    stair_history_adapter=(contract.get('stage')=='joint_tracking_phase_motion_refine_jointtarget160' and
+                           target_contract.get('stage') in (
+                               name for key, name in MOTION_REFINE_STAGES.items()
+                               if key == 'stairs_memory4' or key.startswith('stairs_memory4_')))
+    standup_history_adapter=(contract.get('stage')==MOTION_REFINE_STAGES['standup160'] and
+                             target_contract.get('stage')==MOTION_REFINE_STAGES['standup160_memory8'])
+    history_adapter=stair_history_adapter or standup_history_adapter
+    antiwindup_adapter = stair_antiwindup_migration(contract, target_contract)
+    adapted_keys=({'contract_version','observation_shape','actor_observation_shape','actor_blocks'} if hold_adapter else
+                  {'contract_version','observation_shape','actor_observation_shape','actor_blocks','actor_frame_shape',
+                   'actor_history_frames','history_stacking','stage_config','environment_config','command_sampling'}
+                  if history_adapter else set())
+    if hold_adapter:
+        # Only this explicit migration may append three actor channels. No generic
+        # bypass of a plant, actuator, scale, or action contract is permitted.
+        valid=(contract.get('contract_version')=='uz05_iface_v6_coordination' and
+               target_contract.get('contract_version')=='uz05_iface_v7_hold_goal' and
+               contract.get('observation_shape')==97 and target_contract.get('observation_shape')==100 and
+               contract.get('actor_observation_shape')==41 and target_contract.get('actor_observation_shape')==44 and
+               contract.get('model_xml_sha256')==target_contract.get('model_xml_sha256') and
+               contract.get('actor_blocks',[])[:-1]==target_contract.get('actor_blocks',[])[:-1] and
+               contract['actor_blocks'][-1]['name']=='coordination_reference' and
+               target_contract['actor_blocks'][-1]['name']=='coordination_reference' and
+               contract['actor_blocks'][-1]['width']==3 and target_contract['actor_blocks'][-1]['width']==6 and
+               contract['actor_blocks'][-1]['scale']==target_contract['actor_blocks'][-1]['scale'][:3])
+        if not valid:raise ValueError('Invalid hold-goal observation migration contract')
+    if history_adapter:
+        source_frame=int(contract.get('actor_frame_shape',contract.get('actor_observation_shape',0)))
+        target_frame=int(target_contract.get('actor_frame_shape',0))
+        history=int(target_contract.get('actor_history_frames',1))
+        expected_history=8 if standup_history_adapter else 4
+        valid=(contract.get('contract_version')=='uz05_iface_v7_hold_goal' and
+               target_contract.get('contract_version')=='uz05_iface_v8_actor_history' and
+               source_frame==target_frame==44 and contract.get('actor_history_frames',1)==1 and history==expected_history and
+               target_contract.get('actor_observation_shape')==target_frame*history and
+               target_contract.get('observation_shape')==target_frame*history+contract.get('critic_privileged_shape',0) and
+               contract.get('actor_blocks')==target_contract.get('actor_blocks') and
+               contract.get('model_xml_sha256')==target_contract.get('model_xml_sha256') and
+               contract.get('action_shape')==target_contract.get('action_shape') and
+               contract.get('critic_privileged_blocks')==target_contract.get('critic_privileged_blocks') and
+               (contract.get('actuator_config')==target_contract.get('actuator_config') or antiwindup_adapter) and
+               contract.get('observation_scale')==target_contract.get('observation_scale'))
+        if not valid:raise ValueError(f'Invalid {expected_history}-frame history warm-start contract')
+    wheel_map_adapter = False
+    if adapt_wheel_torque_model:
+        src_act = json.loads(json.dumps(contract.get('actuator_config', {})))
+        tgt_act = json.loads(json.dumps(target_contract.get('actuator_config', {})))
+        src_eff = src_act.get('wheel', {}).get('efficiency')
+        tgt_eff = tgt_act.get('wheel', {}).get('efficiency')
+        if {src_eff, tgt_eff} == {0.7, 1.0}:
+            src_act['wheel']['efficiency'] = tgt_eff
+            wheel_map_adapter = (src_act == tgt_act)
+    mismatch = [key for key in keys if key not in adapted_keys and contract.get(key) != target_contract.get(key)
+                and not (key=='actuator_config' and (antiwindup_adapter or wheel_map_adapter))
+                and not (key=='actuator_config' and allow_target_filter_change
+                         and filter_only_compatible(contract.get(key),target_contract.get(key)))]
+    if mismatch:
+        raise ValueError('Weight initialization interface mismatch: ' + ', '.join(mismatch))
+    numpy_rng, python_rng = np.random.get_state(), random.getstate()
+    try:
+        with torch.random.fork_rng(devices=[]):
+            previous = TrainingPPO.load(str(source), device='cpu')
+    finally:
+        np.random.set_state(numpy_rng)
+        random.setstate(python_rng)
+    weights = previous.policy.state_dict()
+    if hold_adapter:
+        target_weights=model.policy.state_dict()
+        for key in ('mlp_extractor.policy_net.0.weight','mlp_extractor.value_net.0.weight'):
+            old=weights[key]
+            new=torch.zeros_like(target_weights[key])
+            new[:,:41]=old[:,:41]
+            if old.shape[1]>41:new[:,44:]=old[:,41:]
+            weights[key]=new
+    if history_adapter:
+        target_weights=model.policy.state_dict()
+        source_frame=int(contract.get('actor_frame_shape',contract['actor_observation_shape']))
+        target_actor=int(target_contract['actor_observation_shape'])
+        new_frame_start=target_actor-source_frame
+        for key in ('mlp_extractor.policy_net.0.weight','mlp_extractor.value_net.0.weight'):
+            old=weights[key]
+            new=torch.zeros_like(target_weights[key])
+            new[:,new_frame_start:new_frame_start+source_frame]=old[:,:source_frame]
+            if 'value_net' in key:
+                new[:,target_actor:]=old[:,source_frame:]
+            weights[key]=new
+    if not preserve_action_std:weights['log_std'] = model.policy.log_std.detach().clone()
+    model.policy.load_state_dict(weights)
+    if model.policy.optimizer.state:
+        raise ValueError('Weight initialization requires a fresh optimizer')
+    return dict(operation='weight_only_initialization', source_checkpoint=str(source),
+                source_files=protected, source_stage=contract['stage'],
+                source_model_sha256=contract['model_xml_sha256'],
+                target_model_sha256=target_contract['model_xml_sha256'],
+                interface_keys_checked=list(keys),
+                actuator_adapter=('legacy PI to conditional_integration_v1; same gains, limits and torque map'
+                                  if antiwindup_adapter else None),
+                observation_adapter=('append actual acceleration/pitch and hold-return vx at actor index41; zero new input weights; shift critic privileged columns' if hold_adapter else
+                    f'map source actor weights to newest of {int(target_contract["actor_history_frames"])} frames; zero older-frame weights; remap critic privileged columns' if history_adapter else None),
+                retained=['Actor/Critic network weights']+(['action exploration std'] if preserve_action_std else []),
+                restarted=['Adam']+([] if preserve_action_std else ['action exploration std'])+['reward RMS','training counters'],
+                not_claimed=['source trained on target plant or full command range'])
+
+
 def actuator_contract(stage: str = "stand", wheel_torque_model: str = "A_legacy") -> dict:
     """Capture actuator and control-period semantics for checkpoint safety."""
-    params = EnvParams()
+    params = env_params_for_stage(stage)
     if wheel_torque_model == "B_rated":
         params.wheel.efficiency = 1.0
     elif wheel_torque_model != "A_legacy":
         raise ValueError(wheel_torque_model)
     return {
         "joint": asdict(params.joint),
+        **({'wheel_integrator_mode':'conditional_integration_v1'}
+           if STAGE_BY_NAME[stage].wheel_conditional_integration else {}),
+        **({'joint_target_lpf_hz':STAGE_BY_NAME[stage].joint_target_lpf_hz}
+           if STAGE_BY_NAME[stage].joint_target_lpf_hz>0 else {}),
+        **({'joint_target_slew_rad_s':STAGE_BY_NAME[stage].joint_target_slew_rad_s}
+           if STAGE_BY_NAME[stage].joint_target_slew_rad_s>0 else {}),
         **({"actuator_update_mode": "motor_substep", "actuator_dt_s": params.control_dt / params.robot.control_substeps}
            if STAGE_BY_NAME[stage].motor_substep_control else {}),
         **({"action_mode": "independent_wheel_velocity_circular_joint_position_v1",
@@ -73,21 +243,36 @@ def actuator_contract(stage: str = "stand", wheel_torque_model: str = "A_legacy"
 
 def observation_reference(stage: str) -> str:
     spec = STAGE_BY_NAME[stage]
+    if spec.simple_reward_profile == 'bounded_upright':
+        return 'translation_stop_anchor_including_yaw_straight_heading_entry_v2'
     if spec.straight_tracking:
         return "stop_anchor_straight_heading_entry_else_zero_v1"
     return ("stop_anchor_else_zero" if spec.robust_support else
             "zero_command_entry" if spec.precision_control else "episode_initial")
 
 
-def can_preserve_reward_statistics(source_contract: dict, target_stage: str) -> bool:
+def precision_objective(stage: str, params: EnvParams | None = None) -> dict | None:
+    spec = STAGE_BY_NAME[stage]
+    if spec.precision_control:
+        return asdict(precision_rewards_for_stage(spec, params if params is not None else EnvParams()))
+    return None
+
+
+def can_preserve_reward_statistics(source_contract: dict, target_stage: str,
+                                   params: EnvParams | None = None) -> bool:
     source_stage = source_contract.get('stage')
-    if source_stage == target_stage:
+    spec = STAGE_BY_NAME[target_stage]
+    if source_stage == target_stage and not spec.precision_control:
         return True
     # Startup narrows tasks/initial states; its objective is the v16 objective.
     # Keep all other stage transitions behind the normalization-reset guard.
-    if {source_stage, target_stage} != {'joint_tracking_v16', 'joint_tracking_startup'}:
+    compatible_pairs=({'joint_tracking_v16','joint_tracking_startup'},
+                      {'joint_tracking_phase_speed_track','joint_tracking_phase_speed_expand'},
+                      {'joint_tracking_phase_speed_quality120','joint_tracking_phase_speed_quality150'},
+                      {'joint_tracking_phase_speed_quality_repair120','joint_tracking_phase_speed_quality_repair150'})
+    if source_stage != target_stage and {source_stage, target_stage} not in compatible_pairs:
         return False
-    expected = asdict(precision_rewards_for_stage(STAGE_BY_NAME[target_stage], EnvParams()))
+    expected = precision_objective(target_stage, params)
     # Contract JSON stores tuple-valued ranges as lists.
     return (json.dumps(source_contract.get('precision_objective'), sort_keys=True)
             == json.dumps(expected, sort_keys=True))
@@ -101,6 +286,11 @@ def environment_contract(stage: str, domain_randomization: bool, closed_chain_re
         params.domain_randomization.actuator_delay_steps = tuple(actuator_delay_steps)
     params.robot.closed_chain_reset = bool(closed_chain_reset)
     return {"robot": asdict(params.robot),
+            **({'command_reference': {'vx_slew_rate_m_s2': STAGE_BY_NAME[stage].command_slew_rate_m_s2,
+                 'height_reference': 'independent target; no velocity coupling',
+                 **({'yaw_slew_rate_rad_s2':STAGE_BY_NAME[stage].yaw_slew_rate_rad_s2} if STAGE_BY_NAME[stage].yaw_slew_rate_rad_s2>0 else {})},
+                'model_constants': 'recomputed_after_randomization_v1'}
+               if STAGE_BY_NAME[stage].refresh_model_constants else {}),
             "domain_randomization": asdict(params.domain_randomization),
             "disturbance": asdict(params.robust),
             "observation_noise": asdict(params.noise)}
@@ -110,7 +300,8 @@ def make_env(stage: str, rank: int, seed: int, stand_level: int,
              domain_randomization: bool = True, closed_chain_reset: bool = True,
              reset_audit_dir: str = '', wheel_torque_model: str = 'A_legacy',
              command_sampling: str = 'original',
-             actuator_delay_steps: tuple[int, int] | None = None):
+             actuator_delay_steps: tuple[int, int] | None = None,
+             standup_rewards: StandupHeightRefinementRewards | None = None):
     def _init():
         if command_sampling != 'original':
             if reset_audit_dir:raise ValueError('reset-audit-dir is not supported with experimental sampling')
@@ -124,6 +315,11 @@ def make_env(stage: str, rank: int, seed: int, stand_level: int,
         else:
             env = UZ05Env(stage=stage, seed=seed + rank, stand_level=stand_level)
         env.command_sampling = command_sampling
+        if standup_rewards is not None:
+            for _s in STANDUP160_STAGES:
+                _attr = _s.removeprefix('joint_tracking_')
+                if hasattr(env.params, _attr):
+                    setattr(env.params, _attr, standup_rewards)
         if actuator_delay_steps is not None:
             env.params.domain_randomization.actuator_delay_steps = tuple(actuator_delay_steps)
         if wheel_torque_model == "B_rated":
@@ -142,13 +338,15 @@ def write_contract(path: str | Path, stage: str, total_updates: int,
                    version: str = "", domain_randomization: bool = True,
                    closed_chain_reset: bool = True, wheel_torque_model: str = "A_legacy",
                    command_sampling: str = 'original', initialization_provenance: dict | None = None,
-                   actuator_delay_steps: tuple[int, int] | None = None) -> Path:
+                   actuator_delay_steps: tuple[int, int] | None = None,
+                   exploration_config: dict | None = None,
+                   precision_params: EnvParams | None = None) -> Path:
     """写出可审阅的观测/动作接口契约。"""
     path = Path(path)
     if path.suffix == ".zip":
         path = path.with_suffix("")
     contract = {
-        "contract_version": CONTRACT_VERSION,
+        "contract_version": interface_version(stage),
         "stage": stage,
         "version": version,
         "checkpoint_root": "checkpoints",
@@ -156,20 +354,27 @@ def write_contract(path: str | Path, stage: str, total_updates: int,
         "model_xml_sha256": model_xml_sha256(),
         "model_xml_path": str(MODEL_XML),
         "command_sampling": sampling_contract(command_sampling),
+        **({'exploration': exploration_config} if exploration_config else {}),
         "actuator_config": actuator_contract(stage, wheel_torque_model),
         "observation_reference": observation_reference(stage),
         "environment_config": environment_contract(stage, domain_randomization, closed_chain_reset,
                                                actuator_delay_steps),
-        "precision_objective": asdict(precision_rewards_for_stage(STAGE_BY_NAME[stage], EnvParams())) if STAGE_BY_NAME[stage].precision_control else None,
-        "observation_shape": OBS_DIM,
-        "actor_observation_shape": ACTOR_OBS_DIM,
-        "actor_frame_shape": ACTOR_FRAME_DIM,
-        "actor_frame_count": 1,
-        "history_stacking": False,
+        **({"training_objective":training_objective_contract(stage)} if training_objective_contract(stage) else {}),
+        "precision_objective": precision_objective(stage, precision_params),
+        "observation_shape": observation_dim(stage),
+        "actor_observation_shape": actor_observation_dim(stage),
+        "actor_frame_shape": actor_frame_observation_dim(stage),
+        "actor_frame_count": STAGE_BY_NAME[stage].actor_history_frames,
+        "actor_history_frames": STAGE_BY_NAME[stage].actor_history_frames,
+        "history_stacking": STAGE_BY_NAME[stage].actor_history_frames > 1,
         "critic_privileged_shape": PRIV_OBS_DIM,
         "actor_blocks": [{"name": name, "width": width,
                            "scale": OBS_SCALE[name], "source": OBS_SOURCE[name]}
-                         for name, width in ACTOR_OBS_BLOCKS],
+                         for name, width in ACTOR_OBS_BLOCKS] + ([{
+                             "name":"coordination_reference", "width":6 if measured_coordination(stage) else 3,
+                             "scale":[1/1.2,1/np.radians(7.),1.] + ([1/1.2,1/np.radians(7.),10.] if measured_coordination(stage) else []),
+                             "source":("original desired acceleration/pitch reference and age; appended sensor acceleration/pitch target and hold-return vx goal" if measured_coordination(stage) else "software acceleration/pitch reference and clipped command age; sensor-estimated vx")
+                         }] if coordination_observable(stage) else []),
         "critic_privileged_blocks": [{"name": name, "width": width,
                                       "scale": OBS_SCALE[name], "source": OBS_SOURCE[name]}
                                       for name, width in PRIV_OBS_BLOCKS],
@@ -178,8 +383,13 @@ def write_contract(path: str | Path, stage: str, total_updates: int,
         "policy_assistance": "none; PPO actions only",
         "domain_randomization": bool(domain_randomization),
         "actor_simulated_sensor_proxies": [
-            "base_lin_vel", "base_height_rel", "base_pos_rel", "terrain_preview"
+            "base_lin_vel", "base_height_rel", "base_pos_rel",
+            *([] if STAGE_BY_NAME[stage].mask_actor_terrain_preview else ["terrain_preview"]),
         ],
+        "actor_masked_sensor_blocks": (["terrain_preview"]
+            if STAGE_BY_NAME[stage].mask_actor_terrain_preview else []),
+        "actor_history_order": "oldest_to_newest; reset frames repeat the initial observation",
+        "actor_history_period_s": EnvParams().control_dt,
         "action_shape": ACTION_DIM,
         "action_blocks": [
             {"name": name, "width": width, "scale": scale} for name, width, scale in (
@@ -188,7 +398,7 @@ def write_contract(path: str | Path, stage: str, total_updates: int,
         ],
         "stage_config": asdict(STAGE_BY_NAME[stage]),
         "interface_frozen": True,
-        "note": (
+            "note": (
             "观测与动作张量形状在所有 capability 阶段固定；接口版本、MJCF 哈希和执行器参数都相同的 "
             "checkpoint 才可直接继承。actor 不接收仿真任务标签；速度、位移、高度和前向地形值仍是带噪"
             "仿真代理，部署前需要用传感器状态估计替换并标定。"
@@ -204,7 +414,8 @@ def write_contract(path: str | Path, stage: str, total_updates: int,
 
 def require_compatible_contract(checkpoint: Path, stage: str = "stand",
                                 wheel_torque_model: str = "A_legacy",
-                                adapt_wheel_torque_model: bool = False) -> None:
+                                adapt_wheel_torque_model: bool = False,
+                                allow_target_filter_change: bool = False) -> None:
     """拒绝缺少契约、接口不同或训练模型文件不同的 checkpoint。"""
     contract_path = Path(f"{checkpoint}_contract.json")
     if not contract_path.is_file():
@@ -220,16 +431,17 @@ def require_compatible_contract(checkpoint: Path, stage: str = "stand",
     if contract.get("observation_reference", "episode_initial") != expected_reference:
         raise SystemExit("checkpoint 的站位/航向参考与当前模式不同；请从头训练，或使用相同观测参考的 checkpoint 续训。")
     found = contract.get("contract_version")
-    if found != CONTRACT_VERSION:
+    expected_version=interface_version(stage)
+    if found != expected_version:
         raise SystemExit(
-            f"checkpoint 接口为 {found!r}，当前代码要求 {CONTRACT_VERSION!r}: {checkpoint}\n"
-            "观测接口/执行器模型版本已改变；请使用 v5 checkpoint，或去掉 --checkpoint 从头训练。"
+            f"checkpoint 接口为 {found!r}，当前代码要求 {expected_version!r}: {checkpoint}\n"
+            "观测接口/执行器模型版本已改变；请使用匹配接口的 checkpoint，或去掉 --checkpoint 从头训练。"
         )
     expected = {
         "model_xml_sha256": model_xml_sha256(),
         "actuator_config": actuator_contract(stage, wheel_torque_model),
-        "observation_shape": OBS_DIM,
-        "actor_observation_shape": ACTOR_OBS_DIM,
+        "observation_shape": observation_dim(stage),
+        "actor_observation_shape": actor_observation_dim(stage),
         "critic_privileged_shape": PRIV_OBS_DIM,
         "action_shape": ACTION_DIM,
     }
@@ -237,19 +449,33 @@ def require_compatible_contract(checkpoint: Path, stage: str = "stand",
         alternate = "A_legacy" if wheel_torque_model == "B_rated" else "B_rated"
         if contract.get("actuator_config") == actuator_contract(stage, alternate):
             expected["actuator_config"] = contract["actuator_config"]
+    if allow_target_filter_change and filter_only_compatible(
+            contract.get('actuator_config'),expected['actuator_config']):
+        expected['actuator_config']=contract['actuator_config']
     mismatches = {
         key: (contract.get(key), value)
         for key, value in expected.items()
         if contract.get(key) != value
     }
+    if stage in STANDUP160_STAGES:
+        hold = contract.get('stage_config', {}).get('reset_support_hold_s', 0.)
+        expected_hold = STAGE_BY_NAME[stage].reset_support_hold_s
+        if hold != expected_hold:
+            mismatches['stage_config.reset_support_hold_s'] = (hold, expected_hold)
+    if STAGE_BY_NAME[stage].refresh_model_constants:
+        reference_contract=environment_contract(stage, bool(contract.get('domain_randomization',True)))
+        for key in ('command_reference','model_constants'):
+            found=contract.get('environment_config',{}).get(key)
+            if found!=reference_contract[key]:
+                mismatches['environment_config.'+key]=(found,reference_contract[key])
     if mismatches:
         raise SystemExit(
             f"checkpoint 契约与当前模型/张量不一致 {mismatches}: {checkpoint}\n"
-            "请使用当前 v5 checkpoint，或去掉 --checkpoint 从头训练。"
+            "请使用匹配当前接口的 checkpoint，或去掉 --checkpoint 从头训练。"
         )
 
 
-class TrainingPPO(PPO):
+class TrainingPPO(SensorConsistentPPO):
     """Report each iteration after its PPO update, with matching timing/metrics."""
 
     def _excluded_save_params(self):
@@ -343,23 +569,27 @@ class ProgressLogger(BaseCallback):
 
     def __init__(self, stage, save_prefix, save_interval, version="",
                  verbose=False, log_interval=1, adaptive_lr=True, total_updates=0,
-                 tilt_limit_deg=8.6):
+                 tilt_limit_deg=8.6, latest_checkpoint_only=False, yaw_curriculum=None):
         super().__init__()
         self.stage = stage
         self.save_prefix = save_prefix
         self.save_interval = max(1, int(save_interval))
+        self.latest_checkpoint_only = latest_checkpoint_only
         self.version = version
         self.verbose = verbose
         self.log_interval = max(1, int(log_interval))
         self.total_updates = max(1, int(total_updates or 1))
         self.tilt_limit_deg = float(tilt_limit_deg)
+        self.yaw_curriculum = tuple(float(v) for v in yaw_curriculum) if yaw_curriculum is not None else None
         self.term_counts: dict[str, int] = {}
+        self.rollout_term_counts: dict[str, int] = {}
         self.last_info: dict = {}
         self._start = 0.0
         # 验收统计：滚动窗口内的 episode 结果
         #   (是否活满整集, 末段漂移均值, 最大漂移, 最大偏航, 最大倾角, 角速度 RMS)
         self.episodes: deque = deque(maxlen=50)
         self.launch_reached: deque = deque(maxlen=50)
+        self.task_episodes: dict[str, deque] = {}
         # RSL-RL 自适应学习率（对齐开源 desired_kl=0.01）
         self.desired_kl = 0.01
         self.lr_min, self.lr_max = 1.0e-5, 2.0e-4
@@ -373,13 +603,27 @@ class ProgressLogger(BaseCallback):
         self._iteration = 0
         self._collection_seconds = 0.0
 
+    def _sync_yaw_curriculum(self) -> None:
+        if self.yaw_curriculum is None:
+            return
+        start, end = self.yaw_curriculum
+        ramp_updates = max(1.0, 0.75 * float(self.total_updates))
+        frac = min(1.0, float(self._iteration) / ramp_updates)
+        cur_max = start + frac * (end - start)
+        self.training_env.set_attr("_yaw_curriculum_max", float(cur_max))
+        if self.model is not None and self.model.logger is not None:
+            self.logger.record("Curriculum/yaw_max_rad_s", float(cur_max))
+
     def _on_training_start(self) -> None:
         import time
         self._start = time.perf_counter()
         self.model._progress_logger = self
+        self._sync_yaw_curriculum()
 
     def _on_rollout_start(self) -> None:
         self._rollout_start = time.perf_counter()
+        self._sync_yaw_curriculum()
+        self.rollout_term_counts.clear()
         self.reward_window.clear()
         self.control_window.clear()
         self.tracking_window.clear()
@@ -392,6 +636,7 @@ class ProgressLogger(BaseCallback):
             reason = info.get("termination_reason", "running")
             if reason not in ("running", "time_limit"):
                 self.term_counts[reason] = self.term_counts.get(reason, 0) + 1
+                self.rollout_term_counts[reason] = self.rollout_term_counts.get(reason, 0) + 1
             self.last_info = info
             if STAGE_BY_NAME[self.stage].simple_reward:
                 t = info['reward_terms']
@@ -409,7 +654,18 @@ class ProgressLogger(BaseCallback):
                 "joint_saturation_fraction", "wheel_saturation_fraction", "zero_command",
                 "hold_planar_error_m", "hold_heading_error_rad", "leg_drop_difference_m",
                 "leg_differential_velocity_m_s", "wheel_dual_support", "push_force_n",
-                "pitch", "wheel_acceleration_sq")})
+                "pitch", "wheel_acceleration_sq", "support_pitch_error_rad",
+                "wheel_target_left", "wheel_target_right")})
+            if 'coordination_pitch_ref_rad' in info:
+                self.control_window[-1].update({key:info[key] for key in (
+                    'coordination_pitch_ref_rad','coordination_pitch_error_rad','coordination_accel_ref_m_s2','coordination_command_age_s')})
+            if 'coordination_vx_reward_fraction' in info:
+                self.logger.record_mean('Coordination/vx_reward_fraction_mean',info['coordination_vx_reward_fraction'])
+            if 'training_task' in info:
+                task=info['training_task']
+                self.control_window[-1]['training_task']=task
+                if dones is not None and bool(dones[index]):
+                    self.task_episodes.setdefault(task,deque(maxlen=50)).append(reason=='time_limit')
             self.control_window[-1]["pitch_cost"] = info.get("reward_terms", {}).get("pitch_error", 0.0)
             if STAGE_BY_NAME[self.stage].transition_tracking:
                 self.control_window[-1].update({
@@ -421,6 +677,7 @@ class ProgressLogger(BaseCallback):
                 self.control_window[-1].update({
                     "straight_heading_active": info["straight_heading_active"],
                     "heading_error_sq": info["yaw_error"]**2,
+                    "straight_lateral_velocity_m_s": info.get("straight_lateral_velocity_m_s",0.),
                     "straight_tracking_cost": sum(info["reward_terms"].get(k, 0.0) for k in ("straight_heading", "yaw_error_dense")),
                 })
             if STAGE_BY_NAME[self.stage].coordinated_tracking:
@@ -429,6 +686,7 @@ class ProgressLogger(BaseCallback):
                     "coordinated_pose_cost": sum(info["reward_terms"].get(k,0.0) for k in ("tracking_pose_cost", "height_error_dense")),
                     "command_vx": info["command_vx"], "command_yaw": info["command_yaw"],
                     "height_error": info["tracking_height_error"], "vx_error": info["tracking_vx_error"],
+                    "hold_return_vx_error_m_s":info.get("hold_return_vx_error_m_s",0.),
                 })
             if STAGE_BY_NAME[self.stage].compact_support:
                 self.control_window[-1].update({key:info[key] for key in (
@@ -453,7 +711,8 @@ class ProgressLogger(BaseCallback):
                     self._wheel_targets.pop(index, None)
             if STAGE_BY_NAME[self.stage].continuous_position:
                 self.tracking_window.append([
-                    info["tracking_vx_error"], info["tracking_yaw_error"], info["tracking_height_error"]
+                    info["tracking_vx_error"], info["tracking_yaw_error"], info["tracking_height_error"],
+                    info["command_vx"], info["command_yaw"],
                 ])
             # 只在该 episode 真正结束时记录一次
             if dones is not None and index < len(dones) and bool(dones[index]):
@@ -512,6 +771,7 @@ class ProgressLogger(BaseCallback):
             for label, key in (
                 ("Mean action noise std", "train/std"),
                 ("Mean surrogate loss", "train/policy_gradient_loss"),
+                ("Sensor consistency loss", "train/sensor_consistency_loss"),
                 ("Mean value_function loss", "train/value_loss"),
                 ("Mean entropy loss", "train/entropy_loss"),
                 ("Mean kl loss", "train/approx_kl"),
@@ -526,8 +786,15 @@ class ProgressLogger(BaseCallback):
             if episodes:
                 row("Mean reward", np.mean([e["r"] for e in episodes]), ".2f")
                 row("Mean episode length", np.mean([e["l"] for e in episodes]), ".2f")
+                row("Episode/mean_duration_s", np.mean([e["l"] for e in episodes])
+                    * self.training_env.get_attr("params")[0].control_dt, ".2f")
+            failure_count = sum(self.rollout_term_counts.values())
+            for reason, count in sorted(self.rollout_term_counts.items(), key=lambda kv: -kv[1])[:3]:
+                row(f"Failure/{reason}_fraction", count / max(1, failure_count))
+                self.logger.record(f"Failure/{reason}_fraction", count / max(1, failure_count))
             if self.tracking_window:
-                errors = np.asarray(self.tracking_window)
+                samples = np.asarray(self.tracking_window)
+                errors = samples[:, :3]
                 # Absolute errors avoid hiding failures through sign cancellation.
                 for name, value in zip(("vx", "yaw", "height"), np.abs(errors).mean(axis=0)):
                     key = f"Tracking/tracking_{name}_error"
@@ -535,6 +802,15 @@ class ProgressLogger(BaseCallback):
                     self.logger.record(key, value)
                 for name, value in zip(("vx", "yaw", "height"), np.sqrt(np.square(errors).mean(axis=0))):
                     self.logger.record(f"Tracking/{name}_rmse", value)
+                # Include mixed commands and transitions; exclude inactive axes.
+                for axis, error_column, command_column in (("vx", 0, 3), ("yaw", 1, 4)):
+                    for direction, sign in (("positive", 1), ("negative", -1)):
+                        active = sign * samples[:, command_column] > .1
+                        if np.any(active):
+                            key = f"Tracking/{direction}_{axis}_mae"
+                            value = np.abs(errors[active, error_column]).mean()
+                            row(key, value)
+                            self.logger.record(key, value)
             if self.wheel_target_deltas:
                 value = np.sqrt(np.mean(self.wheel_target_deltas))
                 row("Tracking/wheel_target_delta_rms", value)
@@ -597,20 +873,67 @@ class ProgressLogger(BaseCallback):
                 if STAGE_BY_NAME[self.stage].straight_tracking:
                     straight = [v for v in self.control_window if v["straight_heading_active"]]
                     if straight:
-                        self.logger.record("Tracking/straight_heading_rms_deg", np.degrees(np.sqrt(np.mean([v["heading_error_sq"] for v in straight]))))
+                        value=np.degrees(np.sqrt(np.mean([v["heading_error_sq"] for v in straight])))
+                        row("Tracking/straight_heading_rms_deg",value)
+                        self.logger.record("Tracking/straight_heading_rms_deg",value)
+                        value=np.sqrt(np.mean([v['straight_lateral_velocity_m_s']**2 for v in straight]))
+                        row('Tracking/straight_lateral_rms_m_s',value)
+                        self.logger.record('Tracking/straight_lateral_rms_m_s',value)
                     self.logger.record("Reward/straight_tracking_cost_mean", np.mean([v["straight_tracking_cost"] for v in self.control_window]))
                 if STAGE_BY_NAME[self.stage].coordinated_tracking:
                     motion_fraction = np.mean([abs(v['command_vx']) > .01 for v in self.control_window])
                     row('Training/nonzero_vx_frame_fraction', motion_fraction)
                     self.logger.record('Training/nonzero_vx_frame_fraction', motion_fraction)
+                    moving = [v for v in self.control_window if abs(v['command_vx']) > .01]
+                    if moving:
+                        moving_mae = np.mean([abs(v['vx_error']) for v in moving])
+                        row('Tracking/moving_vx_mae', moving_mae)
+                        self.logger.record('Tracking/moving_vx_mae', moving_mae)
                     self.logger.record("Tracking/pose_quality", np.mean([v["tracking_pose_quality"] for v in self.control_window]))
                     self.logger.record("Reward/coordinated_pose_cost_mean", np.mean([v["coordinated_pose_cost"] for v in self.control_window]))
+                    if measured_coordination(self.stage):
+                        holds=[v for v in self.control_window if v['zero_command']]
+                        if holds:
+                            value=np.mean([abs(v['hold_return_vx_error_m_s']) for v in holds])
+                            row('Hold/return_velocity_mae_m_s',value)
+                            self.logger.record('Hold/return_velocity_mae_m_s',value)
+                    coordinated=[v for v in self.control_window if 'coordination_pitch_ref_rad' in v]
+                    if coordinated:
+                        for label,key in [('Coordination/pitch_error_rms_deg','coordination_pitch_error_rad'),
+                                          ('Coordination/pitch_reference_rms_deg','coordination_pitch_ref_rad')]:
+                            value=np.degrees(np.sqrt(np.mean([v[key]**2 for v in coordinated])))
+                            row(label,value);self.logger.record(label,value)
+                        transient=[v for v in coordinated if v['coordination_command_age_s']<.8]
+                        if transient:
+                            value=np.degrees(np.sqrt(np.mean([v['coordination_pitch_error_rad']**2 for v in transient])))
+                            row('Coordination/transient_pitch_error_rms_deg',value)
+                            self.logger.record('Coordination/transient_pitch_error_rms_deg',value)
+                        active=[v for v in coordinated if abs(v['coordination_pitch_ref_rad'])>np.radians(2.)]
+                        if active:
+                            value=np.mean([v['pitch']*np.sign(v['coordination_pitch_ref_rad']) < -np.radians(1.) for v in active])
+                            row('Coordination/opposite_pitch_fraction',value)
+                            self.logger.record('Coordination/opposite_pitch_fraction',value)
+                    for task in sorted({v['training_task'] for v in self.control_window if 'training_task' in v}):
+                        fraction=np.mean([v.get('training_task')==task for v in self.control_window])
+                        self.logger.record(f'TaskFrames/{task}_fraction',fraction)
+                    for task,results in sorted(self.task_episodes.items()):
+                        row(f'TaskSurvival/{task}',float(np.mean(results)))
+                        self.logger.record(f'TaskSurvival/{task}',float(np.mean(results)))
                     for direction, sign in (("forward",1), ("reverse",-1)):
                         samples = [v for v in self.control_window if sign*v["command_vx"] > .1 and abs(v["command_yaw"]) <= .01]
                         if samples:
                             self.logger.record(f"Tracking/{direction}_height_bias_m", np.mean([v["height_error"] for v in samples]))
                             self.logger.record(f"Posture/{direction}_pitch_mean_deg", np.degrees(np.mean([v["pitch"] for v in samples])))
                             self.logger.record(f"Tracking/{direction}_vx_mae", np.mean([abs(v["vx_error"]) for v in samples]))
+                            for label, value in (
+                                (f"Posture/{direction}_pitch_rms_deg", np.degrees(np.sqrt(np.mean([v['pitch']**2 for v in samples])))),
+                                (f"Support/{direction}_leg_drop_difference_rms_m", np.sqrt(np.mean([v['leg_drop_difference_m']**2 for v in samples]))),
+                                (f"Posture/{direction}_roll_rms_deg", np.degrees(np.sqrt(np.mean([v['roll']**2 for v in samples])))),
+                                (f"Posture/{direction}_support_pitch_rms_deg", np.degrees(np.sqrt(np.mean([v['support_pitch_error_rad']**2 for v in samples])))),
+                                (f"Control/{direction}_wheel_common_rad_s", np.mean([(v['wheel_target_left']+v['wheel_target_right'])/2 for v in samples])),
+                            ):
+                                row(label, value)
+                                self.logger.record(label, value)
                 if STAGE_BY_NAME[self.stage].compact_support:
                     for direction in ('forward','backward'):
                         reaches = [v[f'leg_{direction}_reach_{side}_m'] for v in self.control_window for side in ('left','right')]
@@ -683,16 +1006,19 @@ class ProgressLogger(BaseCallback):
             self._save_checkpoint(update)
 
     def _save_checkpoint(self, update: int) -> None:
-        path = f"{self.save_prefix}_iter_{update}"
+        path = self.save_prefix if self.latest_checkpoint_only else f"{self.save_prefix}_iter_{update}"
         self.model.save(path)
         self.training_env.save(f"{path}_vecnormalize.pkl")
+        params = self.training_env.get_attr("params")[0]
         write_contract(path, self.stage, update, self.version,
-                       domain_randomization=self.training_env.get_attr("params")[0].domain_randomization.enabled,
-                       closed_chain_reset=self.training_env.get_attr("params")[0].robot.closed_chain_reset,
-                       wheel_torque_model="B_rated" if self.training_env.get_attr("params")[0].wheel.efficiency == 1.0 else "A_legacy",
+                       domain_randomization=params.domain_randomization.enabled,
+                       closed_chain_reset=params.robot.closed_chain_reset,
+                       wheel_torque_model="B_rated" if params.wheel.efficiency == 1.0 else "A_legacy",
                        command_sampling=self.training_env.get_attr('command_sampling')[0],
                        initialization_provenance=getattr(self.model,'initialization_provenance',None),
-                       actuator_delay_steps=self.training_env.get_attr("params")[0].domain_randomization.actuator_delay_steps)
+                       exploration_config=getattr(self.model,'leg_exploration',None),
+                       actuator_delay_steps=params.domain_randomization.actuator_delay_steps,
+                       precision_params=params)
 
     def _on_training_end(self) -> None:
         if self.term_counts:
@@ -706,14 +1032,47 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="UZ-05 分阶段强化学习训练")
     parser.add_argument("--stage", default="stand", choices=list(CAPABILITY_ORDER))
     parser.add_argument("--checkpoint", default="", help="从该 checkpoint 继承（任意阶段均可）")
+    parser.add_argument('--initialize-from', default='',
+                        help='Copy audited compatible Actor/Critic weights with fresh Adam, exploration and reward RMS')
     parser.add_argument("--wheel-torque-model", choices=("A_legacy", "B_rated"), default="A_legacy",
                         help="Explicit wheel output map; B is an uncalibrated rated-point approximation")
     parser.add_argument("--adapt-wheel-torque-model", action="store_true",
                         help="Explicitly allow loading the alternate A/B wheel map for adaptation only")
     parser.add_argument('--allow-plant-change', action='store_true',
                         help='P0/P1 诊断：plant 或观测接口已改，仍允许从旧契约 checkpoint 暖启动')
+    parser.add_argument('--allow-target-filter-change', action='store_true',
+                        help='Allow only wheel/joint target LPF changes; keep all plant/interface checks')
     parser.add_argument('--command-sampling', choices=SAMPLING_NAMES, default='original',
-                        help='Opt-in command/reset sampling experiment; physics/reward/controller unchanged')
+                        help='Task schedule; objective and command-reference semantics are defined by the selected stage')
+    standup_refinements = {
+        'height': StandupHeightRefinementRewards,
+        'height-yaw': StandupHeightYawRefinementRewards,
+        'height-yaw-stability': StandupHeightYawStabilityRewards,
+        'leg-rise': StandupLegRiseRewards,
+        'height-precision-rise': StandupHeightPrecisionRiseRewards,
+        'steady-straight': StandupSteadyStraightRewards,
+        'fast-response': StandupFastResponseRewards,
+        'terrain-adaptive': StandupTerrainAdaptiveRewards,
+        'terrain-adaptive-tight': StandupTerrainAdaptiveTightRewards,
+        'terrain-adaptive-strict-pitch': StandupTerrainAdaptiveStrictPitchRewards,
+        'stairs-blind': StandupStairsBlindRewards,
+        'stairs-blind-20cm': StandupStairs20cmCleanRewards,
+        'stairs-blind-20cm-smooth': StandupStairs20cmSmoothRewards,
+        'stairs-blind-20cm-ultrasmooth': StandupStairs20cmUltraSmoothRewards,
+        'stairs-blind-20cm-soft': StandupStairs20cmSoftRewards,
+        'stairs-blind-20cm-soft-balanced': StandupStairs20cmSoftBalancedRewards,
+        'stairs-blind-20cm-slew': StandupStairs20cmSlewRewards,
+        'stairs-blind-20cm-allinone': StandupStairs20cmAllInOneRewards,
+        'stairs-blind-20cm-allinone-sharp': StandupStairs20cmAllInOneSharpRewards,
+        'fixed-forward-speed': StandupForwardSpeedRewards,
+        'fixed-reverse-height': StandupReverseHeightRewards,
+        'motion-transients': StandupMotionTransientRewards,
+        'motion-transients-speed-tail': StandupMotionTransientSpeedTailRewards,
+    }
+    parser.add_argument('--standup-refinement', choices=standup_refinements,
+                        help='Opt-in standup160 height, yaw and motion stability objectives')
+    parser.add_argument('--height-overshoot-weight', type=float, default=None,
+                        help='Override the standup refinement penalty weight for height above target')
     parser.add_argument("--updates", type=int, default=1500)
     parser.add_argument("--rollout-steps", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=512)
@@ -727,6 +1086,11 @@ def main() -> None:
     parser.add_argument("--actuator-delay-steps", type=int, nargs=2, default=None,
                         metavar=("LOW", "HIGH"),
                         help="域随机化的执行器延迟范围（控制步，8 ms/步）；不填用 spec 默认 (0,1)")
+    parser.add_argument("--yaw-curriculum", type=float, nargs=2, default=None,
+                        metavar=("START", "END"),
+                        help="平地 yaw 采样上限线性课程：前 75%% updates 从 START 逐步扩至 END (rad/s)，后 25%% 保持 END 巩固")
+    parser.add_argument("--mirror-symmetry-coef", type=float, default=0.0,
+                        help="训练期左右镜像对称正则系数（仅影响训练损失，部署策略与观测/动作契约完全不变）")
     parser.add_argument("--disable-domain-randomization", action="store_true",
                         help="train the specified nominal MJCF dynamics without episode parameter randomization")
     parser.add_argument("--version", default="",
@@ -735,6 +1099,8 @@ def main() -> None:
     parser.add_argument("--out", default="", help="显式指定 checkpoint 前缀（覆盖 --version）")
     parser.add_argument("--tensorboard-log", default="")
     parser.add_argument("--save-interval", type=int, default=250)
+    parser.add_argument("--latest-checkpoint-only", action="store_true",
+                        help="Periodically replace checkpoint instead of accumulating per-iteration files")
     parser.add_argument("--learning-rate", type=float, default=1.0e-4)   # 对齐开源
     parser.add_argument("--entropy-coef", type=float, default=0.005,
                         help="PPO entropy coefficient; reduce for low-noise zero-command refinement")
@@ -743,7 +1109,11 @@ def main() -> None:
     parser.add_argument("--wheel-action-std", type=float, default=None,
                         help="Explicit initial wheel exploration std, overriding the stage default; PPO learns it thereafter")
     parser.add_argument("--preserve-action-std", action="store_true",
-                        help="续训保留 checkpoint 的六维探索标准差，不重新初始化")
+                        help="续训或仅权重迁移时保留来源 checkpoint 的六维探索标准差")
+    parser.add_argument('--leg-noise-fraction', type=float, default=None,
+                        help='Opt-in fraction of initial leg variance assigned to exogenous shared held noise')
+    parser.add_argument('--leg-noise-hold-steps', type=int, default=None,
+                        help='Held exploration block length; defaults to 25 (0.2s); no deployment effect')
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--vecnormalize-path", default="",
                         help="显式指定奖励归一化统计量；默认自动找 <checkpoint>_vecnormalize.pkl")
@@ -757,6 +1127,8 @@ def main() -> None:
                         help="站立分级 0=S0_balance / 1=S1_tighten / 2=S2_accept(±5cm/±5° 验收)")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
+    if args.initialize_from and (args.checkpoint or args.vecnormalize_path):
+        parser.error('--initialize-from uses fresh training state; do not combine with continuation/statistics flags')
     if args.wheel_action_std is not None:
         if not np.isfinite(args.wheel_action_std) or args.wheel_action_std <= 0:
             parser.error('--wheel-action-std must be finite and positive')
@@ -764,9 +1136,32 @@ def main() -> None:
             parser.error('--wheel-action-std conflicts with --preserve-action-std')
     if (args.stage in STARTUP_STAGES) != (args.command_sampling in STARTUP_SAMPLERS):
         parser.error('startup stages require --command-sampling startup_balanced or startup_low')
-    if args.preserve_action_std and not args.checkpoint:
-        parser.error("--preserve-action-std requires --checkpoint")
+    if args.preserve_action_std and not (args.checkpoint or args.initialize_from):
+        parser.error("--preserve-action-std requires --checkpoint or --initialize-from")
     training_stage = STAGE_BY_NAME[args.stage]
+    standup_rewards = None
+    reward_params = EnvParams()
+    if args.standup_refinement:
+        if args.stage not in STANDUP160_STAGES:
+            parser.error('--standup-refinement requires a standup160 stage')
+        standup_rewards = standup_refinements[args.standup_refinement]()
+    if args.height_overshoot_weight is not None:
+        if not hasattr(standup_rewards, 'height_overshoot_weight'):
+            parser.error('--height-overshoot-weight requires an asymmetric standup refinement')
+        if not np.isfinite(args.height_overshoot_weight) or args.height_overshoot_weight < 0:
+            parser.error('--height-overshoot-weight must be finite and nonnegative')
+        standup_rewards = replace(standup_rewards, height_overshoot_weight=args.height_overshoot_weight)
+    if standup_rewards is not None:
+        for _s in STANDUP160_STAGES:
+            _attr = _s.removeprefix('joint_tracking_')
+            if hasattr(reward_params, _attr):
+                setattr(reward_params, _attr, standup_rewards)
+    if args.leg_noise_fraction is not None and not 0 <= args.leg_noise_fraction < 1:
+        parser.error('--leg-noise-fraction must be in [0,1)')
+    if args.leg_noise_hold_steps is not None and args.leg_noise_hold_steps < 1:
+        parser.error('--leg-noise-hold-steps must be positive')
+    if args.leg_noise_fraction and not training_stage.continuous_position:
+        parser.error('Held leg exploration requires circular position actions')
 
     if STAGE_BY_NAME[args.stage].continuous_position:
         args.disable_adaptive_lr = True
@@ -780,7 +1175,8 @@ def main() -> None:
         source = Path(args.checkpoint).expanduser().with_suffix("")
         source_contract = Path(f"{source}_contract.json")
         if (source_contract.is_file() and not args.reset_vecnormalize
-                and not can_preserve_reward_statistics(json.loads(source_contract.read_text()), args.stage)):
+                and not can_preserve_reward_statistics(
+                    json.loads(source_contract.read_text()), args.stage, reward_params)):
             parser.error(f"转入 {args.stage} 时奖励定义变化，必须加 --reset-vecnormalize；默认建议从头训练。")
 
     # ---- 资源护栏：subproc 每个环境一个进程（各带一份 MuJoCo 模型），
@@ -793,6 +1189,9 @@ def main() -> None:
             print(f"[warn] --num-envs {args.num_envs} -> {safe}：{cores} 核机器上 subproc "
                   f"环境建议 ≤ {safe}（想强行超配设 ALLOW_OVERSUBSCRIBE=1）", flush=True)
             args.num_envs = safe
+    required_envs = sampling_contract(args.command_sampling).get('required_num_envs_multiple')
+    if required_envs and args.num_envs % required_envs:
+        parser.error(f'{args.command_sampling} requires num-envs to be a positive multiple of {required_envs} for its frame quota')
     print(f"[resource] num_envs={args.num_envs} cores={cores} "
           f"torch_threads={torch.get_num_threads()}", flush=True)
 
@@ -807,12 +1206,14 @@ def main() -> None:
                 checkpoint_root / version / "checkpoint")
     if not out_path.is_relative_to(checkpoint_root):
         raise SystemExit(f"checkpoint 输出必须位于 {checkpoint_root} 下: {out_path}")
+    if args.initialize_from and Path(args.initialize_from).expanduser().resolve().parent == out_path.parent:
+        parser.error('Weight initialization must use a new output directory')
     out = str(out_path)
     tb = args.tensorboard_log or str(REPO_ROOT / "runs" / version)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[interface] stage={args.stage}  obs={OBS_DIM}  actor={ACTOR_OBS_DIM}  "
+        f"[interface] stage={args.stage}  obs={observation_dim(args.stage)}  actor={actor_observation_dim(args.stage)}  "
         f"critic_priv={PRIV_OBS_DIM}  action={ACTION_DIM}",
         flush=True,
     )
@@ -835,9 +1236,13 @@ def main() -> None:
                  closed_chain_reset=not args.legacy_reset, reset_audit_dir=args.reset_audit_dir,
                  wheel_torque_model=args.wheel_torque_model, command_sampling=args.command_sampling,
                  actuator_delay_steps=(tuple(args.actuator_delay_steps)
-                                       if args.actuator_delay_steps else None))
+                                       if args.actuator_delay_steps else None),
+                 standup_rewards=standup_rewards)
         for r in range(args.num_envs)
     ]))
+    from uz05.exploration import LegExplorationEnv
+    exploration_env = LegExplorationEnv(env, args.seed)
+    env = exploration_env
     if args.reset_vecnormalize:
         stats_path = None
     if stats_path is not None:
@@ -860,7 +1265,8 @@ def main() -> None:
             print("WARNING: 跳过 checkpoint 契约校验（--allow-plant-change）；仅用于 P0/P1 改过 "
                   "plant 或观测接口后的暖启动，结果需按新契约重新验收", flush=True)
         else:
-            require_compatible_contract(checkpoint, args.stage, args.wheel_torque_model, args.adapt_wheel_torque_model)
+            require_compatible_contract(checkpoint, args.stage, args.wheel_torque_model,
+                                        args.adapt_wheel_torque_model,args.allow_target_filter_change)
         try:
             # Override before _setup_model(): load otherwise restores the source
             # seed, rollout buffer shape and learning-rate schedule as well.
@@ -872,7 +1278,7 @@ def main() -> None:
                                     ent_coef=args.entropy_coef)
         except (ValueError, AssertionError, RuntimeError) as error:
             raise SystemExit(
-                f"checkpoint 与当前接口不兼容（obs={OBS_DIM}，actor={ACTOR_OBS_DIM}，"
+                f"checkpoint 与当前接口不兼容（obs={observation_dim(args.stage)}，actor={actor_observation_dim(args.stage)}，"
                 f"action={ACTION_DIM}）：{error}\n"
                 "请使用同接口版本的 checkpoint，或去掉 --checkpoint 从头训练；"
                 "旧版 236/6、226/6 与 73 维 checkpoint 不支持自动迁移。"
@@ -906,7 +1312,7 @@ def main() -> None:
             max_grad_norm=1.0,       # 对齐开源
             ent_coef=args.entropy_coef,
             policy_kwargs=dict(
-                actor_dim=ACTOR_OBS_DIM,
+                actor_dim=actor_observation_dim(args.stage),
                 net_arch=dict(pi=[256, 128, 64], vf=[256, 128, 64]),
                 activation_fn=nn.ELU,
                 # 开源用 init_noise_std=1.0（σ=1.0）。本机实测 σ=1.0 会让策略一上来
@@ -918,6 +1324,21 @@ def main() -> None:
             device=args.device,
             seed=args.seed,
         )
+
+    if args.initialize_from:
+        target = write_contract(out, args.stage, 0, version, precision_params=reward_params,
+                                wheel_torque_model=args.wheel_torque_model)
+        model.initialization_provenance = initialize_policy_weights(
+            model, args.initialize_from, json.loads(target.read_text()),
+            args.allow_target_filter_change, args.preserve_action_std, args.adapt_wheel_torque_model)
+        print(f'[initialize] Actor/Critic: {args.initialize_from}; fresh Adam/reward RMS; action std '+('retained' if args.preserve_action_std else 'restarted'), flush=True)
+
+    model.sensor_consistency=training_objective_contract(args.stage)
+    if model.sensor_consistency:
+        print(f"train_config_sensor_consistency: coefficient={model.sensor_consistency['coefficient']}; sensor-paired joint means; deployment unchanged",flush=True)
+    model.mirror_symmetry=mirror_symmetry_contract(args.stage, args.mirror_symmetry_coef)
+    if model.mirror_symmetry:
+        print(f"train_config_mirror_symmetry: coefficient={model.mirror_symmetry['coefficient']}; left-right XZ mirror loss; deployment unchanged",flush=True)
 
     # Loading also restores the source run's TensorBoard path; keep this run's
     # diagnostics with its own version rather than appending to the old run.
@@ -931,6 +1352,27 @@ def main() -> None:
         print(f"train_config_initial_wheel_action_std: {wheel_std}", flush=True)
     if args.preserve_action_std and model.policy.log_std is not None:
         print(f"train_config_preserved_action_std: {model.policy.log_std.detach().exp().cpu().tolist()}", flush=True)
+
+    if getattr(model, 'leg_exploration', None) and not args.preserve_action_std:
+        parser.error('Resuming held exploration requires --preserve-action-std')
+    exploration_config = exploration_env.configure(model, args.leg_noise_fraction, args.leg_noise_hold_steps)
+    if exploration_config:
+        print(f'train_config_exploration: {exploration_config}', flush=True)
+
+    if args.allow_target_filter_change and (args.checkpoint or args.initialize_from):
+        source=Path(args.checkpoint or args.initialize_from).with_suffix('')
+        source_contract=json.loads(Path(str(source)+'_contract.json').read_text())
+        target_actuators=actuator_contract(args.stage,args.wheel_torque_model)
+        if source_contract['actuator_config']!=target_actuators:
+            model.initialization_provenance=dict(
+                operation='target_filter_transition',source_checkpoint=str(source.resolve()),
+                source_files={s:hashlib.sha256(Path(str(source)+s).read_bytes()).hexdigest()
+                              for s in ('.zip','_contract.json')},
+                source_actuators=source_contract['actuator_config'],target_actuators=target_actuators,
+                retained=('Actor/Critic and Adam' if args.checkpoint else 'Actor/Critic only'),
+                plant_xml_unchanged=source_contract['model_xml_sha256']==model_xml_sha256(),
+                previous_provenance=getattr(model,'initialization_provenance',None))
+            print('[controller] explicit target-filter transition; plant/interface checks retained',flush=True)
 
     total_steps = args.updates * args.rollout_steps * args.num_envs
     print(f"train_config_stage: {args.stage}", flush=True)
@@ -952,20 +1394,28 @@ def main() -> None:
     print("", flush=True)
     (Path(out).parent / "training_config.json").write_text(
         json.dumps({"arguments": vars(args), "stage": asdict(STAGE_BY_NAME[args.stage]),
+                    "git_revision": subprocess.run(['git','rev-parse','HEAD'], cwd=REPO_ROOT,
+                        capture_output=True, text=True, check=False).stdout.strip() or None,
+                    "source_files_sha256": {str(p.relative_to(REPO_ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in [Path(__file__).resolve(), *sorted((REPO_ROOT/'scripts'/'uz05').glob('*.py'))]},
+                    "training_objective":model.sensor_consistency,
+                    "exploration":exploration_config,
                     "initialization_provenance": getattr(model,'initialization_provenance',None),
                     "command_sampling": sampling_contract(args.command_sampling),
                     "model_xml_path": str(MODEL_XML), "model_xml_sha256": model_xml_sha256(),
                     "actuators": actuator_contract(args.stage, args.wheel_torque_model),
                     "environment_config": environment_contract(args.stage, not args.disable_domain_randomization, not args.legacy_reset,
                                                (tuple(args.actuator_delay_steps) if args.actuator_delay_steps else None)),
-                    "precision_objective": asdict(precision_rewards_for_stage(STAGE_BY_NAME[args.stage], EnvParams())) if STAGE_BY_NAME[args.stage].precision_control else None}, indent=2, ensure_ascii=False) + "\n"
+                    "precision_objective": precision_objective(args.stage, reward_params)}, indent=2, ensure_ascii=False) + "\n"
     )
     write_contract(out, args.stage, args.updates, version,
                    domain_randomization=not args.disable_domain_randomization,
                    closed_chain_reset=not args.legacy_reset, wheel_torque_model=args.wheel_torque_model,
                    command_sampling=args.command_sampling,
+                   exploration_config=exploration_config,
                    initialization_provenance=getattr(model,'initialization_provenance',None),
-                   actuator_delay_steps=(tuple(args.actuator_delay_steps) if args.actuator_delay_steps else None))
+                   actuator_delay_steps=(tuple(args.actuator_delay_steps) if args.actuator_delay_steps else None),
+                   precision_params=reward_params)
     model._total_timesteps = total_steps
     if args.initial_state_audit:
         from uz05.experiment_audit import initial_state_audit
@@ -976,16 +1426,24 @@ def main() -> None:
                                 args.log_verbose, args.log_interval,
                                 adaptive_lr=not args.disable_adaptive_lr,
                                 total_updates=args.updates,
-                                tilt_limit_deg=float(np.degrees(level.tilt_limit))),
+                                latest_checkpoint_only=args.latest_checkpoint_only,
+                                tilt_limit_deg=float(np.degrees(level.tilt_limit)),
+                                yaw_curriculum=args.yaw_curriculum),
         log_interval=1,
     )
+    if model.sensor_consistency:model.logger.dump(step=model.num_timesteps)
     model.save(out)
     env.save(f"{out}_vecnormalize.pkl")
+    trained_params = env.get_attr("params")[0]
     contract = write_contract(out, args.stage, args.updates, version,
                               domain_randomization=not args.disable_domain_randomization,
                               closed_chain_reset=not args.legacy_reset, wheel_torque_model=args.wheel_torque_model,
                               command_sampling=args.command_sampling,
-                              initialization_provenance=getattr(model,'initialization_provenance',None))
+                              exploration_config=exploration_config,
+                              initialization_provenance=getattr(model,'initialization_provenance',None),
+                              # 与 _save_checkpoint 同源：CLI 覆盖的延迟范围要写进最终契约，否则回到 spec 默认 (0,2)。
+                              actuator_delay_steps=trained_params.domain_randomization.actuator_delay_steps,
+                              precision_params=trained_params)
     print(f"checkpoint: {out}.zip", flush=True)
     print(f"vecnormalize: {out}_vecnormalize.pkl", flush=True)
     print(f"contract: {contract}", flush=True)

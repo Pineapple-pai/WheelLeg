@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections import deque
 from copy import deepcopy
-from typing import Any
+from dataclasses import replace
+from typing import Any, Callable
 
 import gymnasium as gym
+import mujoco
 import numpy as np
 from gymnasium import spaces
 from scipy.spatial.transform import Rotation
@@ -16,16 +18,20 @@ from .model import TerrainSpec, UZ05Model
 from .observations import ObservationEncoder, SensorEstimator
 from .spec import (
     ACTION_DIM,
+    ACTOR_OBS_BLOCKS,
     STAND_LEVELS,
     DEFAULT_STAGE,
     DOF_ACC_WINDOW,
     EnvParams,
-    OBS_DIM,
+    MOTION_REFINE_STAGES,
+    OBS_DIM, ACTOR_OBS_DIM, coordination_observable, observation_dim, measured_coordination,
     STAGE_BY_NAME,
     StageSpec,
+    actor_frame_observation_dim,
     active_rewards,
     precision_rewards_for_stage,
     env_params_for_stage,
+    vx_transient_band,
 )
 
 TERRAIN_SCAN_POINTS = 17
@@ -34,7 +40,8 @@ TERRAIN_SCAN_POINTS = 17
 class UZ05Env(gym.Env):
     """两轮轮腿机器人的本体感知强化学习环境。
 
-    观测总计 94 维：当前 actor 观测 38 维，critic 特权观测 56 维；不堆叠历史帧，动作固定为 6 维。
+    历史接口94维，pose_fresh/repair为97维；pose_control为100维（actor44 + critic56）。
+    不堆叠历史帧，动作固定为6维。
     观测收集与编码由独立 ObservationEncoder 负责，actor 不接收仿真阶段标签。
     """
 
@@ -46,6 +53,7 @@ class UZ05Env(gym.Env):
         params: EnvParams | None = None,
         seed: int | None = None,
         stand_level: int = 2,
+        terrain_layout: str = "random",
     ):
         super().__init__()
         if stage not in STAGE_BY_NAME:
@@ -72,7 +80,23 @@ class UZ05Env(gym.Env):
         self.tilt_limit = self.stand_level.tilt_limit if stage == "stand" else self.stage.tilt_limit
         self.yaw_limit = self.stand_level.yaw_hard_limit
 
-        terrain = TerrainSpec(kind=self.stage.terrain)
+        terrain_kind = (
+            "flat" if terrain_layout == "flat"
+            else ("all" if terrain_layout == "all"
+                  else ("complex" if terrain_layout == "segmented" else self.stage.terrain))
+        )
+        complex_level = (
+            max(2, self.stage.complex_terrain_level) if terrain_layout == "all"
+            else (max(1, self.stage.complex_terrain_level)
+                  if terrain_layout == "segmented" else self.stage.complex_terrain_level)
+        )
+        terrain = TerrainSpec(kind=terrain_kind,
+            step_height=self.stage.terrain_step_height_m,
+            step_depth=self.stage.terrain_step_depth_m,
+            num_steps=self.stage.terrain_num_steps,
+            start_x=self.stage.terrain_start_x_m,
+            complex_level=complex_level,
+            layout=terrain_layout)
         self.sim = UZ05Model(terrain)
         if self.stage.motor_substep_control and not np.isclose(
             self.params.control_dt, self.sim.model.opt.timestep * self.params.robot.control_substeps
@@ -82,13 +106,18 @@ class UZ05Env(gym.Env):
         self.actuators = ActuatorBank(
             continuous_position=self.stage.continuous_position,
             wheel_velocity_scale_rad_s=self.stage.wheel_velocity_scale_rad_s,
+            joint_target_lpf_hz=self.stage.joint_target_lpf_hz,
+            joint_target_slew_rad_s=self.stage.joint_target_slew_rad_s,
             robot=self.params.robot,
             joint=JointPDController(deepcopy(self.params.joint)),
-            wheel=WheelEscController(deepcopy(self.params.wheel)),
+            wheel=WheelEscController(deepcopy(self.params.wheel),
+                conditional_integration=self.stage.wheel_conditional_integration),
         )
 
         self.action_space = spaces.Box(-1.0, 1.0, (ACTION_DIM,), np.float32)
-        self.observation_space = spaces.Box(-np.inf, np.inf, (OBS_DIM,), np.float32)
+        self.observation_space = spaces.Box(-np.inf, np.inf, (observation_dim(self.stage),), np.float32)
+        self._actor_frame_dim = actor_frame_observation_dim(self.stage)
+        self._actor_history: deque[np.ndarray] = deque(maxlen=self.stage.actor_history_frames)
 
         self.reward_flags = active_rewards(self.stage)
 
@@ -97,11 +126,17 @@ class UZ05Env(gym.Env):
         self.previous_action = np.zeros(ACTION_DIM, dtype=np.float64)
         self.command = np.zeros(5, dtype=np.float64)
         self.command_target = np.zeros(5, dtype=np.float64)
+        self._vx_transition = None
         self.nominal_xy = np.zeros(2, dtype=np.float64)
         self.hold_xy = np.zeros(2, dtype=np.float64)
         self.hold_yaw = 0.0
         self._hold_zero_active = False
+        self._translation_hold_active = False
+        self._hold_xy_latched = True
         self._initial_rolling_vx = 0.0
+        self._low_crouch_start = False
+        self._body_ground_start = False
+        self._standup_complete = False
         self._straight_active = False
         self.straight_yaw = 0.0
         self._previous_control = None
@@ -114,12 +149,22 @@ class UZ05Env(gym.Env):
         self.tilt_exceed_steps = 0
         self.stance_invalid_steps = 0
         self.body_contact_exceed_steps = 0
+        self.lateral_vel_exceed_steps = 0
         self.airborne_prev = 0.0
         self.airborne_steps = 0
         self.jump_phase = 0
         self.jump_timer = 0.0
         self.last_landing_impact = 0.0
         self._last_reward_terms: dict[str, float] = {}
+        self._stairs_x_before = 0.0
+        self._stairs_obstacle_contact_s = 0.0
+        self._stairs_attempt_start_step = None
+        self._stairs_completed_steps = 0
+        self._stairs_last_completion_step = 0
+        self._stairs_flat_episode = False
+        self._stairs_descend_episode = False
+        self._yaw_curriculum_max: float | None = None
+        self._reset_stair_load()
         self._tracking_quality = 1.0
         self._station_max_abs = 0.0
         self._yaw_max_abs = 0.0
@@ -141,8 +186,171 @@ class UZ05Env(gym.Env):
         if stage.continuous_position:
             # Fixed mixture from the first reset, independent of training progress.
             # v8: equal modes; v9: fixed 20/45/15/20 stop/straight/turn/mixed.
-            mode = (int(self.rng.choice(4, p=(.20, .45, .15, .20)))
-                    if stage.straight_tracking else int(self.rng.integers(4)))
+            if stage.terrain in ("stairs", "all") and stage.zero_command_prob <= 0.0 and stage.vx_range[0] > 0.0:
+                mode = 1  # Always command forward stair traversal when zero_command_prob == 0.
+            elif stage.terrain in ("stairs", "all") and stage.zero_command_prob > 0.0:
+                # All-in-one stairs / all-terrain stage: episode-level split between
+                # (1) flat or complex-terrain arena (x=-18/-20m), (2) up 20cm stairs, (3) down 20cm stairs.
+                target = np.zeros(5, dtype=np.float64)
+                if self._stairs_descend_episode:
+                    # Expand descending speed band up to 1.15 m/s while retaining mid-speed coverage.
+                    if self.rng.random() < 0.25:
+                        target[0] = self.rng.uniform(0.40, 0.70)
+                    else:
+                        target[0] = self.rng.uniform(0.70, 1.15)
+                    desc_lo = max(0.28, float(stage.base_height_range[0]))
+                    desc_hi = float(stage.base_height_range[1])
+                    if desc_hi > desc_lo + 0.03 and self.rng.random() < 0.40:
+                        target[3] = self.rng.uniform(desc_lo, desc_lo + 0.03)
+                    else:
+                        target[3] = self.rng.uniform(min(desc_lo + 0.03, desc_hi), desc_hi)
+                elif self._stairs_flat_episode:
+                    prev_vx = float(self.command_target[0])
+                    prev_yaw = float(self.command_target[2])
+                    prev_h = float(self.command_target[3])
+                    band = self.rng.random()
+                    if band < 0.33:
+                        target[3] = self.rng.uniform(float(stage.base_height_range[0]), 0.28)
+                    elif band < 0.66:
+                        target[3] = self.rng.uniform(0.28, 0.32)
+                    else:
+                        target[3] = self.rng.uniform(0.32, float(stage.base_height_range[1]))
+                    if not (self.steps == 0 and self._body_ground_start):
+                        bx = float(self.sim.base_pos[0])
+                        by = float(self.sim.base_pos[1])
+                        sub = self.rng.random()
+                        vx_lo, vx_hi = float(stage.vx_range[0]), float(stage.vx_range[1])
+                        yaw_hi = float(max(abs(stage.yaw_range[0]), abs(stage.yaw_range[1])))
+                        if self._yaw_curriculum_max is not None:
+                            yaw_hi = min(yaw_hi, float(self._yaw_curriculum_max))
+                        on_complex = (
+                            self.sim.terrain.kind == "all"
+                            and self.sim.terrain_kind_active not in ("flat", "segmented")
+                        )
+                        if on_complex:
+                            cx = float(self.sim.hfield_center_x)
+                            dx_c, dy_c = bx - cx, by
+                            if abs(dx_c) > 9.0 or abs(dy_c) > 9.0:
+                                # Keep high-speed complex-terrain episodes inside the 28m x 28m hfield
+                                quat = self.sim.base_quat
+                                cur_yaw = float(Rotation.from_quat([quat[1], quat[2], quat[3], quat[0]]).as_euler("xyz")[2])
+                                to_center = float(np.arctan2(-dy_c, -dx_c))
+                                ang_err = float(np.arctan2(np.sin(to_center - cur_yaw), np.cos(to_center - cur_yaw)))
+                                if abs(ang_err) > 0.7:
+                                    target[2] = float(np.clip(2.0 * np.sign(ang_err), -min(4.0, yaw_hi), min(4.0, yaw_hi)))
+                                else:
+                                    target[0] = self.rng.uniform(1.2, min(1.8, vx_hi))
+                            elif (abs(prev_vx) > 1.3 and sub < 0.35):
+                                # High-speed braking on complex terrain
+                                if (stage.base_height_range[0] <= prev_h <= stage.base_height_range[1]
+                                        and self.rng.random() < 0.80):
+                                    target[3] = prev_h
+                            elif sub < 0.36:
+                                # Forward on complex terrain: 1.2..2.0 m/s on rollable terrains, 0.8..1.5 m/s on sharp-impulse bumps/asymmetric
+                                if self.sim.terrain_kind_active in ("bumps_steps", "asymmetric"):
+                                    target[0] = self.rng.uniform(0.8, min(1.5, vx_hi))
+                                elif self.rng.random() < 0.30:
+                                    target[0] = self.rng.uniform(1.2, min(1.5, vx_hi))
+                                else:
+                                    target[0] = self.rng.uniform(min(1.5, vx_hi), vx_hi)
+                            elif sub < 0.58:
+                                # Reverse on complex terrain: -1.2..-2.0 m/s on rollable terrains, -0.8..-1.5 m/s on sharp-impulse bumps/asymmetric
+                                if self.sim.terrain_kind_active in ("bumps_steps", "asymmetric"):
+                                    target[0] = self.rng.uniform(max(-1.5, vx_lo), -0.8)
+                                elif self.rng.random() < 0.30:
+                                    target[0] = self.rng.uniform(max(-1.5, vx_lo), -1.2)
+                                else:
+                                    target[0] = self.rng.uniform(vx_lo, max(-1.5, vx_lo))
+                            elif sub < 0.85:
+                                # Complex-terrain rotation: 50% in-place spin, 50% smooth turning arc
+                                sign = -1.0 if self.rng.random() < 0.50 else 1.0
+                                if self.rng.random() < 0.50:
+                                    # In-place rotation on rough/undulating/slope/asymmetric/bumps
+                                    c_yaw_hi = min(5.5, yaw_hi)
+                                    target[2] = sign * self.rng.uniform(min(1.5, c_yaw_hi), c_yaw_hi)
+                                else:
+                                    # Smooth curved traversal on complex terrain
+                                    arc_vx_hi = min(1.4, vx_hi) if self.sim.terrain_kind_active in ("bumps_steps", "asymmetric") else min(1.6, vx_hi)
+                                    target[0] = self.rng.uniform(1.0, arc_vx_hi)
+                                    c_arc_hi = min(2.2, yaw_hi)
+                                    target[2] = sign * self.rng.uniform(min(0.6, c_arc_hi), c_arc_hi)
+                            else:
+                                # Stationary hold & height transitions on complex terrain
+                                pass
+                        elif bx > -4.5:
+                            # Stay well clear of the x=1.0m stairs during high-speed flat episodes
+                            target[0] = self.rng.uniform(vx_lo, min(-0.8, vx_lo * 0.4))
+                        elif ((abs(prev_vx) > 1.2 and sub < 0.60)
+                              or ((abs(prev_vx) > 0.25 or abs(prev_yaw) > 1.0) and sub < 0.40)):
+                            # Crisp damped braking to zero (oversample ±1.2..2.0 m/s emergency stops)
+                            if (stage.base_height_range[0] <= prev_h <= stage.base_height_range[1]
+                                    and self.rng.random() < 0.80):
+                                target[3] = prev_h
+                        elif sub < 0.28:
+                            # Flat forward speed up to 2.0 m/s
+                            if self.rng.random() < 0.30:
+                                target[0] = self.rng.uniform(0.6, min(1.4, vx_hi))
+                            else:
+                                target[0] = self.rng.uniform(min(1.4, vx_hi), vx_hi)
+                        elif sub < 0.52:
+                            # Flat reverse speed down to -2.0 m/s
+                            if self.rng.random() < 0.30:
+                                target[0] = self.rng.uniform(max(-1.4, vx_lo), -0.6)
+                            else:
+                                target[0] = self.rng.uniform(vx_lo, max(-1.4, vx_lo))
+                        elif sub < 0.90:
+                            # Flat in-place high-rate yaw spin; balanced 50/50 left/right
+                            # (mirror symmetry regularizer enforces exact left/right parity).
+                            sign = -1.0 if self.rng.random() < 0.50 else 1.0
+                            u_y = self.rng.random()
+                            lo0 = min(1.5, yaw_hi)
+                            mid1 = max(lo0, 0.50 * yaw_hi)
+                            mid2 = max(mid1, 0.80 * yaw_hi)
+                            if u_y < 0.20:
+                                mag = self.rng.uniform(lo0, mid1)
+                            elif u_y < 0.60:
+                                mag = self.rng.uniform(mid1, mid2)
+                            else:
+                                mag = self.rng.uniform(mid2, yaw_hi)
+                            target[2] = sign * mag
+                        else:
+                            # Stationary stand & height transitions (0.24 <-> 0.36)
+                            pass
+                else:
+                    climb_lo = max(0.32, float(stage.base_height_range[0]))
+                    target[3] = self.rng.uniform(climb_lo, float(stage.base_height_range[1]))
+                    if self.steps == 0 and self.rng.random() < 0.25:
+                        pass
+                    else:
+                        # Expand ascending speed band up to 1.55 m/s (strong coverage of 1.30..1.55 m/s high-speed climb)
+                        climb_hi = min(1.55 if stage.terrain == "all" else 1.30, float(stage.vx_range[1]))
+                        u_c = self.rng.random()
+                        if u_c < 0.25:
+                            target[0] = self.rng.uniform(0.60, min(1.05, climb_hi))
+                        elif u_c < 0.60:
+                            target[0] = self.rng.uniform(min(1.05, climb_hi), min(1.30, climb_hi))
+                        else:
+                            target[0] = self.rng.uniform(min(1.30, climb_hi), climb_hi)
+                self.set_command_target(target)
+                zero_like = bool(np.max(np.abs(target[[0, 2]])) <= 0.01)
+                if self._stairs_descend_episode:
+                    hold_steps = stage.long_command_hold_steps
+                elif not self._stairs_flat_episode:
+                    hold_steps = (100, 175) if zero_like else stage.long_command_hold_steps
+                elif abs(target[2]) > 2.0:
+                    # At 3.0 rad/s^2 yaw slew rate, reaching 8-10 rad/s needs ~3.0-3.3 s;
+                    # hold 4.4-6.0 s so the policy sustains settled peak spin for 1.5-2.7 s.
+                    hold_steps = (550, 750)
+                elif zero_like:
+                    # Hold 3.0-4.4s after braking so residual creep is penalized through settling.
+                    hold_steps = (375, 550)
+                else:
+                    hold_steps = (250, 420)
+                self.command_steps_left = int(self.rng.integers(*hold_steps))
+                return
+            else:
+                mode = (int(self.rng.choice(4, p=(.20, .45, .15, .20)))
+                        if stage.straight_tracking else int(self.rng.integers(4)))
             target = np.zeros(5, dtype=np.float64)
             target[3] = self.rng.uniform(*stage.base_height_range)
             if stage.recovery_sampling and self.rng.random() < .40:
@@ -218,8 +426,7 @@ class UZ05Env(gym.Env):
                     target[:] = self.command_target
                     target[0] *= -1
                     reversal = True
-            self.command_target = target
-            self.command[:] = target
+            self.set_command_target(target)
             zero_like = bool(np.max(np.abs(target[[0, 2]])) <= 0.01)
             hold_steps = (stage.zero_command_hold_steps if stage.precision_control
                           and (mode == 0 or (stage.robust_support and zero_like)) else stage.command_hold_steps)
@@ -254,6 +461,32 @@ class UZ05Env(gym.Env):
         self.command[0] = 0.0  # 平滑逼近
         self.command[3] = target[3]
 
+    def set_command_target(self, target) -> None:
+        """Publish a requested endpoint; the smooth stage preserves current vx."""
+        initial_vx = float(self.command[0])
+        if self.steps == 0:
+            self._vx_transition = (0, initial_vx) if abs(target[0] - initial_vx) > .01 else None
+        elif abs(target[0] - self.command_target[0]) > .01:
+            self._vx_transition = (self.steps, initial_vx)
+        prev_vx = float(self.command_target[0])
+        self.command_target[:] = target
+        if prev_vx <= 0.01 < float(self.command_target[0]) and self._stairs_attempt_start_step is None:
+            self._stairs_last_completion_step = self.steps
+        if self.stage.command_slew_rate_m_s2 > 0:
+            yaw=float(self.command[2])
+            self.command[1:] = self.command_target[1:]
+            if self.stage.yaw_slew_rate_rad_s2>0:self.command[2]=yaw
+        else:
+            self.command[:] = self.command_target
+
+    def _slew_command(self) -> None:
+        limit = self.stage.command_slew_rate_m_s2 * self.params.control_dt
+        self.command[0] += float(np.clip(self.command_target[0]-self.command[0], -limit, limit))
+
+        if self.stage.yaw_slew_rate_rad_s2>0:
+            limit=self.stage.yaw_slew_rate_rad_s2*self.params.control_dt
+            self.command[2]+=float(np.clip(self.command_target[2]-self.command[2],-limit,limit))
+
     def _advance_command(self) -> None:
         if self.stage.continuous_position:
             if self.command_steps_left <= 0:
@@ -278,19 +511,71 @@ class UZ05Env(gym.Env):
     # ==================================================================
     # 重置
     # ==================================================================
-    def reset(self, *, seed: int | None = None, options: dict | None = None):
+    def reset(self, *, seed: int | None = None, options: dict | None = None,
+              support_hold_frame: Callable[[float], None] | None = None):
         super().reset(seed=seed)
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         self.sim.reset(self.params.robot.reset_height)
         stage = self.stage
+        forced_ground = (options or {}).get('body_ground_start')
+        if forced_ground is not None and not isinstance(forced_ground, (bool, np.bool_)):
+            raise ValueError('body_ground_start reset option must be boolean')
+        if forced_ground and stage.init_body_ground_probability <= 0.:
+            raise ValueError('body-ground starts require an enabled training stage')
+        self._body_ground_start = (bool(forced_ground) if forced_ground is not None else
+            stage.init_body_ground_probability > 0.
+            and self.rng.random() < stage.init_body_ground_probability)
+        self._low_crouch_start = (
+            not self._body_ground_start and stage.init_low_crouch_probability > 0.
+            and self.rng.random() < stage.init_low_crouch_probability
+        )
+        support_start = self._body_ground_start or self._low_crouch_start
+        self._standup_complete = not self._body_ground_start
+
+        # 地形生成（complex/all 模式每回合采样或保持全地形；关 DR 时保持平地）
+        if self.sim.terrain.kind in ("complex", "all"):
+            self.sim.generate_complex_terrain(
+                self.rng if self.params.domain_randomization.enabled else None
+            )
 
         # 落地起步 or 空中起步
         airborne = stage.init_airborne_prob and self.rng.random() < stage.init_airborne_prob
         height_offset = 0.0
         if airborne:
             height_offset = float(self.rng.uniform(*stage.init_airborne_height))
-        self.sim.data.qpos[2] += height_offset + float(
+        self._stairs_descend_episode = bool(
+            stage.terrain in ("stairs", "all")
+            and self.sim.terrain.kind in ("stairs", "all")
+            and self.sim.terrain.layout != "all"
+            and stage.stair_descend_prob > 0.0
+            and not self._body_ground_start
+            and self.rng.random() < stage.stair_descend_prob
+        )
+        self._stairs_flat_episode = bool(
+            stage.terrain in ("stairs", "all")
+            and stage.zero_command_prob > 0.0
+            and not self._stairs_descend_episode
+            and (self._body_ground_start or self.rng.random() < stage.zero_command_prob)
+        )
+        terrain_z0 = (
+            float(self.sim.terrain_surface_height(0.0, 0.0))
+            if self.sim.terrain.kind in ("complex", "all") else 0.0
+        )
+        if self._stairs_descend_episode:
+            top_x = (stage.terrain_start_x_m
+                     + (stage.terrain_num_steps - 1) * stage.terrain_step_depth_m + 0.80)
+            self.sim.data.qpos[0] = top_x
+            terrain_z0 = float(stage.terrain_num_steps * stage.terrain_step_height_m)
+        elif self._stairs_flat_episode and self.sim.terrain.kind == "all" and self.sim.terrain.layout != "all":
+            # Spawn at the center of the 28m x 28m complex/flat training hfield (x=-18m)
+            cx = float(self.sim.hfield_center_x)
+            self.sim.data.qpos[0] = cx
+            terrain_z0 = float(self.sim.terrain_surface_height(cx, 0.0))
+        elif self._stairs_flat_episode and self.sim.terrain.kind == "stairs":
+            # Open flat runway well before the x=1.0m stairs for full 0<->2.0 m/s step acceleration
+            self.sim.data.qpos[0] = -20.0
+        self.sim.data.qpos[2] += terrain_z0 + height_offset + float(
             self.rng.uniform(-stage.init_height_offset, stage.init_height_offset)
         )
 
@@ -310,6 +595,24 @@ class UZ05Env(gym.Env):
             min(limit, 0.25 * self.yaw_limit) if stage.name == "stand" else limit
         )
         yaw = float(self.rng.uniform(-yaw_init_limit, yaw_init_limit))
+        if stage.terrain in ("stairs", "all") and stage.stair_descend_prob > 0.0:
+            if self._stairs_descend_episode:
+                # Progressive oblique descend curriculum centered on the current
+                # 3-5 deg frontier: 30% aligned (±2°), 50% frontier (±5.5°),
+                # 20% stretch (±8.5°), avoiding the zero-reward ±12° cliff.
+                u_yaw = self.rng.random()
+                if u_yaw < 0.30:
+                    desc_yaw_lim = np.radians(2.0)
+                elif u_yaw < 0.80:
+                    desc_yaw_lim = np.radians(5.5)
+                else:
+                    desc_yaw_lim = np.radians(8.5)
+                yaw = np.pi + float(self.rng.uniform(-desc_yaw_lim, desc_yaw_lim))
+            elif not self._stairs_flat_episode:
+                asc_yaw_lim = np.radians(2.0) if self.rng.random() < 0.50 else np.radians(8.0)
+                yaw = float(self.rng.uniform(-asc_yaw_lim, asc_yaw_lim))
+        elif self._stairs_descend_episode:
+            yaw += np.pi
         quat = Rotation.from_euler("xyz", [roll, pitch, yaw]).as_quat()
         self.sim.data.qpos[3:7] = [quat[3], quat[0], quat[1], quat[2]]
 
@@ -322,8 +625,39 @@ class UZ05Env(gym.Env):
         # 关节
         self.sim.data.qpos[self.sim.hip_qpos_adr] = self.rng.uniform(-0.05, 0.05, 4)
         self.sim.data.qvel[self.sim.hip_dof_adr] = self.rng.uniform(-0.2, 0.2, 4)
+        if support_start:
+            # Close the passive chain, then place the lowest collidable support
+            # on the ground without integration.
+            if self._body_ground_start:
+                # Sample wheel-forward low-crouch poses along the Exp B manifold:
+                # u=0 (expB_02): link2=0.18, link4=0.86, pitch=-8.5 deg
+                # u=1 (expB_01): link2=0.53, link4=1.21, pitch=+11.3 deg
+                u = float(self.rng.random())
+                l2_base = 0.18 + u * (0.53 - 0.18) + float(self.rng.uniform(-0.02, 0.02))
+                l4_base = 0.86 + u * (1.21 - 0.86) + float(self.rng.uniform(-0.02, 0.02))
+                jitter = self.rng.uniform(-0.015, 0.015, 4)
+                self.sim.data.qpos[self.sim.hip_qpos_adr] = [
+                    l2_base + float(jitter[0]),
+                    l4_base + float(jitter[1]),
+                    l2_base + float(jitter[2]),
+                    l4_base + float(jitter[3]),
+                ]
+                roll_g = float(self.rng.uniform(-np.radians(1.0), np.radians(1.0)))
+                pitch_deg = (-8.5 + u * (11.3 - (-8.5))) + float(self.rng.uniform(-3.0, 3.0))
+                pitch_g = float(np.radians(pitch_deg))
+                quat_g = Rotation.from_euler("xyz", [roll_g, pitch_g, yaw]).as_quat()
+                self.sim.data.qpos[3:7] = [quat_g[3], quat_g[0], quat_g[1], quat_g[2]]
+            else:
+                self.sim.data.qpos[3:7] = [1., 0., 0., 0.]
+                self.sim.data.qpos[self.sim.hip_qpos_adr] = [
+                    .90179863, .83210764, -.83207005, -.89471259
+                ]
+            self.sim.data.qpos[self.sim.reset_projector.qpos] = self.sim.reset_projector.reference
+            self.sim.data.qpos[2] = 0.
+            self.sim.data.qvel[:] = 0.
         self._initial_rolling_vx = 0.0
-        if stage.moving_start_probability > 0 and self.rng.random() < stage.moving_start_probability:
+        if (not support_start and stage.moving_start_probability > 0
+                and self.rng.random() < stage.moving_start_probability):
             sign=int(self.rng.choice([-1,1],p=(stage.translation_reverse_probability,
                                              1-stage.translation_reverse_probability)))
             self._initial_rolling_vx=float(self.rng.uniform(*stage.moving_start_speed_range))*sign
@@ -335,7 +669,8 @@ class UZ05Env(gym.Env):
         dr = self.params.domain_randomization
         if dr.enabled:
             self.domain = dr.sample(self.rng)
-            self.sim.apply_randomization(self._nominal_model, self.domain)
+            self.sim.apply_randomization(self._nominal_model, self.domain,
+                                         refresh_constants=self.stage.refresh_model_constants)
             self.actuators.joint.params.kp = self.params.joint.kp * self.domain["joint_kp_scale"][0]
             self.actuators.joint.params.kd = self.params.joint.kd * self.domain["joint_kd_scale"][0]
             self.actuators.wheel.params.torque_per_amp_joint = (
@@ -351,8 +686,88 @@ class UZ05Env(gym.Env):
             self.actuators.wheel.params.speed_kp_a_per_rad_s = self.params.wheel.speed_kp_a_per_rad_s
             self.domain = {name: (0.0, 0.0) for name in dr.PARAM_NAMES}
             self.sim.apply_randomization(self._nominal_model, {k: (1.0 if "scale" in k else 0.0, 0.0)
-                                                              for k in dr.PARAM_NAMES})
+                                                              for k in dr.PARAM_NAMES},
+                                         refresh_constants=self.stage.refresh_model_constants)
         self.sim.forward()
+
+        self._low_crouch_projection = None
+        if support_start:
+            from .reset_projection import ProjectionError
+            self._low_crouch_projection = self.sim.reset_projector.project(self.sim.data)
+            ground_id = mujoco.mj_name2id(
+                self.sim.model, mujoco.mjtObj.mjOBJ_GEOM, "ground"
+            )
+            if ground_id < 0:
+                raise RuntimeError("low-crouch reset requires the model ground geom")
+            distances = np.array([
+                mujoco.mj_geomDistance(self.sim.model, self.sim.data, geom_id,
+                                       ground_id, 1., np.zeros(6))
+                for geom_id in self.sim.wheel_geoms
+            ])
+            collidable = [i for i in range(1, self.sim.model.ngeom)
+                          if self.sim.model.geom_bodyid[i] > 0
+                          and (self.sim.model.geom_contype[i]
+                               or self.sim.model.geom_conaffinity[i])]
+            if self._body_ground_start:
+                min_ground_dist = min(
+                    mujoco.mj_geomDistance(
+                        self.sim.model, self.sim.data, geom_id, ground_id, 1., np.zeros(6)
+                    )
+                    for geom_id in collidable
+                )
+                # Tiny contact overlap primes static contact without a drop.
+                self.sim.data.qpos[2] -= float(min_ground_dist) + 1e-7
+            else:
+                self.sim.data.qpos[2] = -float(distances.mean())
+            self.sim.forward()
+            wheel_distances = np.array([
+                mujoco.mj_geomDistance(self.sim.model, self.sim.data, geom_id,
+                                       ground_id, 1., np.zeros(6))
+                for geom_id in self.sim.wheel_geoms
+            ])
+            body_clearance = min(mujoco.mj_geomDistance(
+                self.sim.model, self.sim.data, geom_id, ground_id, 1., np.zeros(6)
+            ) for geom_id in self.sim.body_geoms)
+            support_clearance = min(float(np.min(wheel_distances)), float(body_clearance))
+            if (self.sim.reset_projector.errors(self.sim.data).max() > 1e-8
+                    or (support_clearance > 1e-5 if self._body_ground_start
+                        else np.max(np.abs(wheel_distances)) > 1e-5)
+                    or min(mujoco.mj_geomDistance(
+                        self.sim.model, self.sim.data, geom_id, ground_id, 1., np.zeros(6)
+                    ) for geom_id in collidable) < -1e-5
+                    or (False if self._body_ground_start else body_clearance < .05)):
+                raise ProjectionError(
+                    "invalid supported reset: closed chain, wheel contact, or clearance check failed"
+                )
+            if self.sim.terrain.kind in ("complex", "all") and self.sim.hfield_geom >= 0:
+                h_under = max(
+                    float(self.sim.terrain_surface_height(
+                        float(self.sim.data.geom_xpos[g, 0]),
+                        float(self.sim.data.geom_xpos[g, 1]),
+                    ))
+                    for g in collidable
+                )
+                if h_under > 0.0:
+                    self.sim.data.qpos[2] += h_under
+                    self.sim.forward()
+                for _ in range(8):
+                    min_c = min([0.0] + [float(c.dist) for c in self.sim.data.contact])
+                    if min_c >= -1e-5:
+                        break
+                    self.sim.data.qpos[2] += max(1e-4, -min_c * 1.5 + 1e-5)
+                    self.sim.forward()
+            penetration = max([0.] + [-float(c.dist) for c in self.sim.data.contact])
+            if penetration > 1e-5:
+                raise ProjectionError(
+                    "invalid supported reset: closed chain, wheel contact, or clearance check failed"
+                )
+        elif self.sim.terrain.kind in ("complex", "all") and self.sim.hfield_geom >= 0:
+            for _ in range(8):
+                min_c = min([0.0] + [float(c.dist) for c in self.sim.data.contact])
+                if min_c >= -1e-5:
+                    break
+                self.sim.data.qpos[2] += max(1e-4, -min_c * 1.5 + 1e-5)
+                self.sim.forward()
 
         # ---- 执行器延迟：固定诊断值 + 域随机化（若开启）----
         delay = max(0, int(self.params.actuator_delay_steps))
@@ -400,11 +815,16 @@ class UZ05Env(gym.Env):
                 raise ValueError('reset_projection_attempts must be positive')
             for attempt in range(attempts):
                 try:
-                    result = self.sim.reset_projector.project(self.sim.data)
+                    # Supported poses have already been projected before
+                    # ground placement. Reprojecting after the vertical
+                    # shift can move the passive chain onto another local fit.
+                    result = (self._low_crouch_projection if support_start
+                              else self.sim.reset_projector.project(self.sim.data))
                     geometry = self.sim.wheel_stance()
-                    if any(not .15 < geometry[f'leg_drop_{side}_m'] < .34
-                           or abs(geometry[f'wheel_fore_aft_{side}_m']) > .10
-                           for side in ('left', 'right')):
+                    if (not support_start and any(
+                            not .15 < geometry[f'leg_drop_{side}_m'] < .34
+                            or abs(geometry[f'wheel_fore_aft_{side}_m']) > .10
+                            for side in ('left', 'right'))):
                         raise ProjectionError('invalid local wheel-leg assembly')
                     # Robust stages deliberately start clear of terrain. Legacy
                     # low-height stages retain their original ground placement.
@@ -422,6 +842,39 @@ class UZ05Env(gym.Env):
                     self.sim.data.qvel[self.sim.hip_dof_adr] = self.rng.uniform(-.2, .2, 4)
                     self.sim.data.qvel[self.sim.reset_projector.dofs] = 0.
 
+        # Preparation belongs to reset, before the first policy observation.
+        # Integrate ordinary contact dynamics while holding the sampled pose;
+        # never freeze coordinates or include these frames in PPO transitions.
+        hold_s = float(stage.reset_support_hold_s) if support_start else 0.
+        if (hold_s == 0. and self._body_ground_start
+                and stage.terrain in ("stairs", "all") and stage.stair_descend_prob > 0.0
+                and self.params.domain_randomization.enabled
+                and self.rng.random() < 0.60):
+            # Expose body-ground standup to settled resting poses (matching the
+            # 1.0 s pre-PPO replay hold) without changing the stage contract.
+            hold_s = float(self.rng.uniform(0.3, 1.0))
+        if not np.isfinite(hold_s) or hold_s < 0.:
+            raise ValueError('reset_support_hold_s must be finite and nonnegative')
+        hold_steps = int(np.ceil(hold_s / self.sim.model.opt.timestep))
+        hold_target = self.sim.joint_positions().copy()
+        self.actuators.reset()
+        if support_hold_frame is not None and hold_steps:
+            support_hold_frame(0.)
+        for hold_step in range(hold_steps):
+            self.sim.data.ctrl[self.sim.hip_actuator_ids] = self.actuators.joint.torque(
+                hold_target, np.zeros(4), self.sim.joint_positions(), self.sim.joint_velocities())
+            current = self.actuators.wheel.current(
+                np.zeros(2), self.sim.wheel_velocities(), float(self.sim.model.opt.timestep))
+            self.sim.data.ctrl[self.sim.wheel_actuator_ids] = self.actuators.wheel.motor_command(
+                self.actuators.wheel.torque_from_current(current))
+            self.sim.step()
+            if support_hold_frame is not None:
+                support_hold_frame((hold_step + 1) * float(self.sim.model.opt.timestep))
+        if hold_steps:
+            if not (np.isfinite(self.sim.data.qpos).all() and np.isfinite(self.sim.data.qvel).all()):
+                raise RuntimeError('nonfinite state during reset support hold')
+        self.sim.data.ctrl[:] = 0.
+
         self.nominal_xy = self.sim.data.qpos[:2].copy()
         reset_quat = self.sim.base_quat
         reset_rot = Rotation.from_quat([
@@ -431,10 +884,13 @@ class UZ05Env(gym.Env):
         self.hold_xy = self.nominal_xy.copy()
         self.hold_yaw = self.nominal_yaw
         self._hold_zero_active = False
+        self._translation_hold_active = False
+        self._hold_xy_latched = True
         self._straight_active = False
         self.straight_yaw = self.nominal_yaw
         self._previous_control = None
         self.steps = 0
+        self._vx_transition = None
         self.previous_action[:] = 0.0
         self.prev_leg_lengths = self.sim.leg_lengths()
         # 6 个主动关节速度历史（算 dof_acc，官方特权观测项；窗口见 spec.DOF_ACC_WINDOW）
@@ -448,7 +904,13 @@ class UZ05Env(gym.Env):
         self.tilt_exceed_steps = 0
         self.stance_invalid_steps = 0
         self.body_contact_exceed_steps = 0
+        self.lateral_vel_exceed_steps = 0
+        self._stairs_obstacle_contact_s = 0.0
         self.airborne_prev = 0.0
+        self._stairs_attempt_start_step = None
+        self._stairs_completed_steps = 0
+        self._stairs_last_completion_step = 0
+        self._reset_stair_load()
         self.airborne_steps = 0
         self.jump_phase = 0
         self.jump_timer = 0.0
@@ -461,6 +923,20 @@ class UZ05Env(gym.Env):
         self._ang_vel_samples = 0
         self._station_window: deque = deque(maxlen=200)   # 末段稳态漂移窗口
         self.actuators.reset()
+        self._coordination_accel_ref=0.0
+        self._coordination_pitch_ref=0.0
+        self._coordination_command_age_s=0.0
+        self._coordination_previous_command_vx=None
+        self._coordination_observed_key=None
+        self._coordination_applied_reference=(0.,0.,0.)
+        self._legacy_coordination_accel_ref=0.
+        self._legacy_coordination_pitch_ref=0.
+        self._measured_accel_step=None
+        self._reference_observation_step=None
+        self._measured_previous_vx=None
+        self._coordination_applied_pitch=0.
+        self._hold_return_goal=0.
+        self._applied_hold_return_goal=0.
         geometry = self.sim.wheel_stance()
         self._previous_leg_drop = np.array([geometry["leg_drop_left_m"], geometry["leg_drop_right_m"]])
         self._push_force[:] = 0.0
@@ -469,8 +945,14 @@ class UZ05Env(gym.Env):
                                 if self.params.robust.pushes_enabled else 0)
         _, _, _, airborne_now = self.sim.contact_state(terrain_only=self.stage.robust_support)
         self.airborne_prev = airborne_now
+        if self.stage.command_slew_rate_m_s2 > 0:
+            self.command[0] = 0.
+            if self.stage.yaw_slew_rate_rad_s2>0:self.command[2]=0.
         self._sample_command()
-        return self._obs(), {}
+        self._actor_history.clear()
+        return self._pack_actor_history(self._obs(), reset=True), {"low_crouch_start": bool(self._low_crouch_start),
+                             "body_ground_start": bool(self._body_ground_start),
+                             "reset_support_hold_s": hold_steps * float(self.sim.model.opt.timestep)}
 
     # ==================================================================
     # 观测状态收集；打包、缩放和加噪由 observations.py 负责
@@ -491,7 +973,11 @@ class UZ05Env(gym.Env):
         self._support_diag = {**support, **sim.leg_envelope(), **sim.wheel_axle_geometry(),
                               **sim.support_posture(),
                               "leg_differential_velocity_m_s": float(drop_rate[0] - drop_rate[1])}
-        wheel_force, wheel_hit, body_hit, airborne = sim.contact_state(terrain_only=self.stage.robust_support)
+        # On the stair task, wheel and chassis contact with the obstacle are
+        # useful proprioceptive events. Other robust-support stages retain the
+        # ground-only wheel-contact convention.
+        terrain_only_contacts = self.stage.robust_support and self.stage.terrain not in ("stairs", "all")
+        wheel_force, wheel_hit, body_hit, airborne = sim.contact_state(terrain_only=terrain_only_contacts)
         base_x = float(sim.base_pos[0])
         base_height_rel = float(sim.base_pos[2] - sim.support_height(base_x, float(sim.base_pos[1])))
         yaw = float(rot.as_euler("xyz")[2])
@@ -544,10 +1030,113 @@ class UZ05Env(gym.Env):
             "base_lin_vel_true": lin_vel_body,
             "base_pos_rel_true": sim.data.qpos[:2] - self._position_reference(),
         }
+        observation_rng=self.rng
+        if self.stage.command_slew_rate_m_s2>0:
+            # Re-publishing a software reference in the same physics frame must
+            # not advance sensor noise or low-pass estimators a second time.
+            from copy import deepcopy
+            if self._reference_observation_step!=self.steps:
+                self._reference_observation_step=self.steps
+                self._reference_observation_rng=deepcopy(self.rng)
+                self._reference_estimator_state=(self._estimator.filtered.copy(),self._estimator.primed)
+                self._reference_coordination_state={key:deepcopy(getattr(self,key)) for key in (
+                    '_coordination_accel_ref','_coordination_pitch_ref','_coordination_command_age_s',
+                    '_coordination_previous_command_vx','_coordination_observed_key',
+                    '_legacy_coordination_accel_ref','_legacy_coordination_pitch_ref',
+                    '_measured_accel_step','_measured_previous_vx','_hold_return_goal')}
+            else:
+                observation_rng=deepcopy(self._reference_observation_rng)
+                filtered,primed=self._reference_estimator_state
+                self._estimator.filtered[:]=filtered;self._estimator.primed=primed
+                for key,value in self._reference_coordination_state.items():setattr(self,key,deepcopy(value))
+        if self.stage.mask_actor_terrain_preview:
+            # This stage trains obstacle contact from proprioception; the
+            # critic still receives the privileged simulator terrain scan.
+            blocks["terrain_preview"] = np.zeros(3, dtype=np.float64)
         observation, self._raw_cache, self._obs_cache = self._observation_encoder.encode(
-            blocks, self.rng, estimator=self._estimator,
+            blocks, observation_rng, estimator=self._estimator,
             noise_scale=float(self._sensor.get("noise_scale", 1.0)),
         )
+        if self.stage.mask_actor_terrain_preview:
+            preview_index = next(i for i, (name, _) in enumerate(ACTOR_OBS_BLOCKS)
+                                 if name == "terrain_preview")
+            preview_start = sum(width for _, width in ACTOR_OBS_BLOCKS[:preview_index])
+            observation[preview_start:preview_start + 3] = 0.0
+            self._raw_cache["terrain_preview"] = np.zeros(3, dtype=np.float64)
+            self._obs_cache["terrain_preview"] = np.zeros(3, dtype=np.float64)
+        if coordination_observable(self.stage):
+            p=precision_rewards_for_stage(self.stage,self.params)
+            # Software reference uses exactly the velocity estimate visible to
+            # the actor. Update once per physics frame, never on repeated _obs.
+            key=(self.steps,float(self.command[0]))
+            if key != self._coordination_observed_key:
+                from .coordination import update_pitch_reference
+                p=precision_rewards_for_stage(self.stage,self.params)
+                changed=(self._coordination_previous_command_vx is None or
+                         abs(self.command[0]-self._coordination_previous_command_vx)>.01)
+                self._coordination_command_age_s=(0. if changed else
+                    self._coordination_command_age_s+self.params.control_dt)
+                previous=0. if changed else self._coordination_accel_ref
+                # Actor base_lin_vel follows gravity(3), gyro(3), heading(2).
+                sensed_vx=float(observation[8])/2.
+                in_place_spin = abs(float(self.command[2])) > 0.5 and abs(float(self.command[0])) <= 0.01
+                if measured_coordination(self.stage):
+                    # Preserve source observation semantics, including its filter.
+                    # New actual-acceleration goals are separate appended channels.
+                    from dataclasses import replace
+                    legacy=replace(p,coordination_filter_tau_s=p.legacy_reference_filter_tau_s)
+                    self._legacy_coordination_accel_ref,self._legacy_coordination_pitch_ref=update_pitch_reference(
+                        legacy,command_vx=self.command[0],
+                        actual_vx=0.0 if in_place_spin else sensed_vx,
+                        previous_accel=0. if changed else self._legacy_coordination_accel_ref,
+                        dt=self.params.control_dt)
+                    # Command changes must not erase real acceleration history.
+                    # Repeated observations in the same frame do not differentiate twice.
+                    if self._measured_accel_step != self.steps:
+                        from .coordination import measured_pitch_reference
+                        if in_place_spin:
+                            # During pure in-place high-rate yaw spin, Coriolis
+                            # (-omega_z * v_y) from small CoM offset saturates
+                            # the acceleration pitch reference to +/-6 deg and
+                            # fights level-spin posture. Smoothly decay to 0.
+                            self._coordination_accel_ref,self._coordination_pitch_ref=measured_pitch_reference(
+                                p,estimated_vx=0.0,previous_vx=0.0,
+                                previous_accel=self._coordination_accel_ref,dt=self.params.control_dt,
+                                frame_correction=0.0)
+                        else:
+                            sensed_v=observation[8:11]/2.
+                            sensed_omega=observation[3:6]/.25
+                            correction=float(np.cross(sensed_omega,sensed_v)[0])
+                            self._coordination_accel_ref,self._coordination_pitch_ref=measured_pitch_reference(
+                                p,estimated_vx=sensed_vx,previous_vx=self._measured_previous_vx,
+                                previous_accel=self._coordination_accel_ref,dt=self.params.control_dt,
+                                frame_correction=correction)
+                        self._measured_previous_vx=sensed_vx
+                        self._measured_accel_step=self.steps
+                else:
+                    self._coordination_accel_ref,self._coordination_pitch_ref=update_pitch_reference(
+                        p,command_vx=self.command[0],actual_vx=sensed_vx,
+                        previous_accel=previous,dt=self.params.control_dt)
+                self._coordination_previous_command_vx=float(self.command[0])
+                self._coordination_observed_key=key
+            accel=(self._legacy_coordination_accel_ref if measured_coordination(self.stage) else self._coordination_accel_ref)
+            angle=(self._legacy_coordination_pitch_ref if measured_coordination(self.stage) else self._coordination_pitch_ref)
+            reference=np.array([accel/1.2,angle/np.radians(7.),
+                min(self._coordination_command_age_s,1.)],dtype=np.float32)
+            if measured_coordination(self.stage):
+                from .coordination import hold_return_velocity
+                self._hold_return_goal=0.
+                if not self.command_active:
+                    # Same noisy position and heading estimates as the actor.
+                    # The saved hold yaw is a task reference, not a hidden state.
+                    sensed_yaw=self.hold_yaw+np.arctan2(observation[6],observation[7])
+                    delta=observation[12:14]  # base_pos_rel has unit scale
+                    error=float(np.cos(sensed_yaw)*delta[0]+np.sin(sensed_yaw)*delta[1])
+                    self._hold_return_goal=hold_return_velocity(p,error)
+                reference=np.r_[reference,np.float32(self._coordination_accel_ref/1.2),
+                    np.float32(self._coordination_pitch_ref/np.radians(7.)),
+                    np.float32(self._hold_return_target()/.10)].astype(np.float32)
+            observation=np.concatenate((observation[:ACTOR_OBS_DIM],reference,observation[ACTOR_OBS_DIM:]))
         return observation
 
     def _sync_hold_reference(self) -> None:
@@ -561,19 +1150,52 @@ class UZ05Env(gym.Env):
                 q = self.sim.base_quat
                 self.straight_yaw = float(Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_euler("xyz")[2])
             self._straight_active = bool(straight)
+        balanced = self.stage.simple_reward_profile == 'bounded_upright'
+        if balanced:
+            translation_hold = abs(self.command[0]) <= .01
+            if not translation_hold:
+                self._hold_xy_latched = False
+                self._hold_xy_still_steps = 0
+            else:
+                if not self._translation_hold_active:
+                    self._hold_xy_latched = False
+                    self._hold_xy_still_steps = 0
+                if not self._hold_xy_latched:
+                    self.hold_xy = self.sim.base_pos[:2].copy()
+                    body_vx = float(self.sim.body_frame(self.sim.base_lin_vel_world)[0])
+                    if abs(body_vx) <= 0.06:
+                        self._hold_xy_still_steps = getattr(self, '_hold_xy_still_steps', 0) + 1
+                        if self._hold_xy_still_steps >= 15:
+                            self._hold_xy_latched = True
+                    else:
+                        self._hold_xy_still_steps = 0
+            self._translation_hold_active = translation_hold
         zero = not self.command_active
         if zero and not self._hold_zero_active:
-            self.hold_xy = self.sim.base_pos[:2].copy()
+            if not balanced:
+                self.hold_xy = self.sim.base_pos[:2].copy()
             q = self.sim.base_quat
             self.hold_yaw = float(Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_euler("xyz")[2])
         # Repeated stop commands and height changes do not move this reference.
         self._hold_zero_active = zero
 
     def _position_reference(self) -> np.ndarray:
+        if self.stage.simple_reward_profile == 'bounded_upright' and abs(self.command[0]) <= .01:
+            return self.hold_xy
         if self.stage.robust_support and self.command_active:
             # Velocity tracking must not depend on accumulated episode position.
             return self.sim.base_pos[:2].copy()
         return self.hold_xy if self.stage.precision_control and self._hold_zero_active else self.nominal_xy
+
+    def _hold_return_target(self) -> float:
+        """Cached sensor-derived task goal; never an actuator command."""
+        return (float(self._hold_return_goal) if measured_coordination(self.stage)
+                and not self.command_active else 0.)
+
+    def _straight_lateral_velocity(self) -> float:
+        """World horizontal velocity normal to the captured straight direction."""
+        vx,vy=self.sim.base_lin_vel_world[:2]
+        return float(-np.sin(self.straight_yaw)*vx+np.cos(self.straight_yaw)*vy)
 
     def _heading_error(self, yaw: float | None = None) -> float:
         """Wrapped heading error against the stage's hold/straight reference."""
@@ -627,18 +1249,41 @@ class UZ05Env(gym.Env):
 
     def step(self, action):
         sim = self.sim
+        height_potential_before = self._height_tracking_potential()
+        stair_climb_potential_before = self._stairs_climb_potential()
+        self._stairs_completed_steps_before = int(self._stairs_completed_steps)
+        self._stairs_x_before = float(sim.base_pos[0])
         action = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
         applied = action
         if self._action_delay:
             self._action_queue.append(np.array(action, copy=True))
             applied = self._action_queue.popleft()
-        self._advance_command()
+        if not coordination_observable(self.stage):
+            self._advance_command()
+        if measured_coordination(self.stage):
+            self._applied_hold_return_goal=self._hold_return_target()
+        if coordination_observable(self.stage):
+            self._coordination_applied_reference=(self._coordination_accel_ref,
+                self._coordination_pitch_ref,self._coordination_command_age_s)
+        if self.stage.simple_pitch_reference=='acceleration' and not coordination_observable(self.stage):
+            from .coordination import update_pitch_reference
+            current=float(self.command[0])
+            if self._coordination_previous_command_vx is None or abs(current-self._coordination_previous_command_vx)>.01:
+                self._coordination_command_age_s=0.0
+            else:
+                self._coordination_command_age_s+=self.params.control_dt
+            self._coordination_previous_command_vx=current
+            p=precision_rewards_for_stage(self.stage,self.params)
+            self._coordination_accel_ref,self._coordination_pitch_ref=update_pitch_reference(p,
+                command_vx=self.command[0],actual_vx=sim.body_frame(sim.base_lin_vel_world)[0],
+                previous_accel=self._coordination_accel_ref,dt=self.params.control_dt)
         self._sync_hold_reference()
 
         quat = self.sim.base_quat
         rot = Rotation.from_quat([quat[1], quat[2], quat[3], quat[0]])
         rpy = rot.as_euler("xyz")
         pitch = float(rpy[1])
+        self._coordination_applied_pitch=pitch
         pitch_rate = float(self.sim.body_frame(self.sim.base_ang_vel_world)[1])
         body_vx = float(self.sim.body_frame(self.sim.base_lin_vel_world)[0])
         station_error = float(self.sim.data.qpos[0] - self.nominal_xy[0])
@@ -694,6 +1339,8 @@ class UZ05Env(gym.Env):
             control = dict(control)
             control["motor_leg_torque_samples"] = np.stack([v["leg_torque"] for v in motor_controls])
             control["motor_wheel_current_samples"] = np.stack([v["wheel_current"] for v in motor_controls])
+            control["motor_wheel_integral_current_samples"] = np.stack(
+                [v["wheel_integral_current"] for v in motor_controls])
             control["motor_leg_demand_samples"] = np.stack([v["leg_torque_demand"] for v in motor_controls])
         if self.stage.pitch_control:
             control["wheel_acceleration_samples"] = np.diff(wheel_velocity_samples, axis=0) / float(sim.model.opt.timestep)
@@ -725,6 +1372,7 @@ class UZ05Env(gym.Env):
             np.concatenate([self.sim.joint_velocities(), self.sim.wheel_velocities()])
         )
         obs = self._obs(current_action=action)
+        self._update_stair_load(control)
         terminated, truncated, reasons = self._termination()
         reward, terms = self._reward(control, state, action, terminated)
         output_metrics = self._output_metrics(control)
@@ -745,17 +1393,30 @@ class UZ05Env(gym.Env):
             "joint_saturation_per_joint": np.mean(np.abs(self._effort_samples(control)[:, :4]) >= .99, axis=0),
             "zero_command": float(not self.command_active),
             "hold_planar_error_m": (float(np.linalg.norm(sim.base_pos[:2] - self._position_reference()))
-                                    if not self.command_active else 0.0),
+                                    if not self.command_active or self._translation_hold_active else 0.0),
             "hold_heading_error_rad": abs(self._heading_error()) if not self.command_active else 0.0,
             "tracking_vx_error": float(sim.body_frame(sim.base_lin_vel_world)[0] - self.command[0]),
             "tracking_yaw_error": float(post_ang_vel_body[2] - self.command[2]),
             "tracking_height_error": float(self._raw_cache["base_height_rel"][0] - self.command[3]),
+            "reward_base_height_m": self._reward_base_height(),
             "command_height": float(self.command[3]),
             "reward_terms": terms,
             "tracking_pose_quality": self._tracking_quality,
             "initial_rolling_vx": self._initial_rolling_vx,
             "reward_unattributed": 0.0,
             "termination_reason": reasons,
+            "stair_completed_steps": self._stairs_completed_steps,
+            "stair_load_elapsed_s": self._stair_load_elapsed_s,
+            "stair_load_landing_grace": self._stair_load_landing_step is not None,
+            "stair_load_anomaly": self._stair_load_anomaly,
+            "stair_load_terrain_seen": self._stair_load_terrain_seen,
+            "stair_load_contact_seen": self._stair_load_contact_seen,
+            "stair_load_baseline": (np.zeros(6) if self._stair_load_baseline is None else
+                                    self._stair_load_baseline.copy()),
+            "stair_load_threshold": (np.zeros(6) if self._stair_load_threshold is None else
+                                     self._stair_load_threshold.copy()),
+            "stair_attempt_elapsed_s": (0.0 if self._stairs_attempt_start_step is None else
+                (self.steps - self._stairs_attempt_start_step) * self.params.control_dt),
             # 域随机化：原始值，供日志/复盘（critic 看到的是归一化版）
             "domain": {k: v[0] for k, v in self.domain.items()},
             # 传感器估计器：每回合采样，供复盘（未进 critic 域参数，见 spec）
@@ -775,6 +1436,7 @@ class UZ05Env(gym.Env):
             "yaw_error": yaw_error,
             "yaw_error_abs": abs(yaw_error),
             "straight_heading_active": self.stage.straight_tracking and self._straight_active,
+            "straight_lateral_velocity_m_s": self._straight_lateral_velocity(),
             "yaw_max_abs": self._yaw_max_abs,
             "roll_rate": float(post_ang_vel_body[0]),
             "pitch_rate": float(post_ang_vel_body[1]),
@@ -813,7 +1475,146 @@ class UZ05Env(gym.Env):
             "airborne": float(self._raw_cache["contact_flag"][3]),
             "body_contact": float(self._raw_cache["contact_flag"][2]),
         }
-        return obs, float(reward), bool(terminated), bool(truncated), self._info
+        if self.stage.simple_pitch_reference=='acceleration':
+            self._info.update(coordination_accel_ref_m_s2=self._coordination_accel_ref,
+                coordination_pitch_ref_rad=self._coordination_pitch_ref,
+                coordination_pitch_error_rad=float(post_rpy[1])-self._coordination_pitch_ref,
+                coordination_command_age_s=self._coordination_command_age_s)
+        if coordination_observable(self.stage):
+            accel,reference,age=self._coordination_applied_reference
+            self._info.update(coordination_accel_ref_m_s2=accel,
+                coordination_pitch_ref_rad=reference,
+                coordination_pitch_error_rad=float(post_rpy[1])-reference,
+                coordination_command_age_s=age)
+        if measured_coordination(self.stage):
+            self._info['hold_return_target_vx_m_s']=self._applied_hold_return_goal
+            self._info['hold_return_vx_error_m_s']=float(sim.body_frame(sim.base_lin_vel_world)[0])-self._applied_hold_return_goal
+        if self.stage.name=='joint_tracking_phase_coordinate_refine':
+            from .coordination import velocity_reward_fraction
+            self._info['coordination_vx_reward_fraction']=velocity_reward_fraction(p,self._coordination_command_age_s)
+        if coordination_observable(self.stage):
+            # Publish command switches before the next action is selected. The
+            # completed transition's reward/info retain the command just used.
+            self.command_steps_left-=1
+            if self.command_steps_left<=0 and not (terminated or truncated):
+                self._sample_command()
+                obs=self._obs(current_action=action)
+            if self.stage.command_slew_rate_m_s2 > 0 and not (terminated or truncated):
+                self._slew_command()
+                obs=self._obs(current_action=action)
+        if height_potential_before is not None:
+            # Include scheduled command changes in the next-state potential.
+            # True terminals have zero potential. Time limits retain it because
+            # PPO bootstraps terminal_observation on truncation.
+            after = 0. if terminated else self._height_tracking_potential()
+            terms['height_progress'] = self.stage.ppo_gamma*after-height_potential_before
+            reward += terms['height_progress']
+        if stair_climb_potential_before is not None:
+            # Privileged wheel geometry shapes the training reward only; actor
+            # observations and the deployed policy remain proprioceptive.
+            gained_steps = max(0, int(self._stairs_completed_steps - self._stairs_completed_steps_before))
+            after = 0. if terminated else self._stairs_climb_potential()
+            # When a step completes, current-step potential resets to the next riser;
+            # credit full completion of the finished step instead of dropping potential.
+            if self.stage.terrain_num_steps > 1 and gained_steps > 0 and not terminated:
+                p_stair = precision_rewards_for_stage(self.stage, self.params)
+                after_for_diff = (0. if after is None else after) + p_stair.stair_climb_potential_weight * gained_steps
+            else:
+                after_for_diff = 0. if after is None else after
+            terms['stair_climb_progress'] = (
+                self.stage.ppo_gamma * after_for_diff - stair_climb_potential_before)
+            reward += terms['stair_climb_progress']
+            p_stair = precision_rewards_for_stage(self.stage, self.params)
+            step_bonus = float(getattr(p_stair, 'stair_step_bonus', 0.0))
+            if step_bonus > 0.0 and gained_steps > 0:
+                terms['stair_step_bonus'] = step_bonus * gained_steps
+                reward += terms['stair_step_bonus']
+        return self._pack_actor_history(obs), float(reward), bool(terminated), bool(truncated), self._info
+
+    def _pack_actor_history(self, observation: np.ndarray, reset: bool = False) -> np.ndarray:
+        """Stack actor frames while keeping one current privileged critic frame."""
+        observation = np.asarray(observation, dtype=np.float32)
+        actor = observation[:self._actor_frame_dim].copy()
+        privileged = observation[self._actor_frame_dim:]
+        if reset:
+            self._actor_history.clear()
+            for _ in range(self.stage.actor_history_frames):
+                self._actor_history.append(actor.copy())
+        elif self.stage.actor_history_frames > 1:
+            self._actor_history.append(actor)
+        stacked = (actor if self.stage.actor_history_frames == 1
+                   else np.concatenate(tuple(self._actor_history)))
+        return np.concatenate((stacked, privileged)).astype(np.float32, copy=False)
+
+    def _reward_base_height(self, stage=None):
+        """One exact height reference for both dense and potential rewards."""
+        stage = stage or self.stage
+        pos = self.sim.base_pos
+        if stage.terrain_height_reward_span_m > 0:
+            quat = self.sim.base_quat
+            yaw = Rotation.from_quat([quat[1],quat[2],quat[3],quat[0]]).as_euler('xyz')[2]
+            ground = self.sim.terrain_patch_height(pos, float(yaw), stage.terrain_height_reward_span_m)
+        else:
+            ground = self.sim.support_height(float(pos[0]), float(pos[1]))
+        return float(pos[2]-ground)
+
+    def _height_tracking_potential(self):
+        if not self.stage.simple_reward:
+            return None
+        p = precision_rewards_for_stage(self.stage, self.params)
+        if not hasattr(p, 'height_progress_weight'):
+            return None
+        if self._body_ground_start and self.stage.standup_height_progress_cap > p.height_progress_cap:
+            # Extend only the ground episode's potential range. Ordinary motion
+            # keeps the source reward exactly, including the original cap.
+            p = replace(p, height_progress_cap=self.stage.standup_height_progress_cap)
+        from .simple_rewards import height_tracking_potential
+        height = self._reward_base_height()
+        return height_tracking_potential(p, height-float(self.command[3]),
+                                         abs(self.command[2]) > .01)
+
+    def _stairs_climb_potential(self):
+        if (self.stage.terrain not in ("stairs", "all") or not self.stage.simple_reward
+                or self._stairs_flat_episode
+                or not self.reward_flags.get("terrain", False)
+                or self.command[0] <= .01):
+            return None
+        rewards = precision_rewards_for_stage(self.stage, self.params)
+        centers = self.sim.data.site_xpos[self.sim.wheel_sites]
+        radius = self.sim.wheel_radius
+        start = self.stage.terrain_start_x_m
+        depth = self.stage.terrain_step_depth_m
+        height = self.stage.terrain_step_height_m
+        approach = max(radius, .05)
+        if self._stairs_descend_episode:
+            completed = min(int(self._stairs_completed_steps), int(self.stage.terrain_num_steps))
+            if completed >= self.stage.terrain_num_steps:
+                return 0.0
+            ledge = start + (self.stage.terrain_num_steps - 1 - completed) * depth
+            x0 = ledge + radius + approach
+            x_progress = np.clip((x0 - centers[:, 0]) / (depth + radius + approach), 0.0, 1.0)
+            return float(rewards.stair_climb_potential_weight * np.mean(x_progress))
+        if self.stage.terrain_num_steps <= 1:
+            x0 = start - radius - approach
+            x_progress = np.clip((centers[:, 0] - x0) /
+                                 (depth + 2.0*radius + approach), 0.0, 1.0)
+            near_riser = np.clip((centers[:, 0] - x0) / approach, 0.0, 1.0)
+            lift_progress = np.clip((centers[:, 2] - radius) / max(height, 1e-6),
+                                    0.0, 1.0)
+            wheel_progress = np.maximum(x_progress, near_riser * lift_progress)
+            return float(rewards.stair_climb_potential_weight * np.mean(wheel_progress))
+        completed = min(int(self._stairs_completed_steps), int(self.stage.terrain_num_steps))
+        if completed >= self.stage.terrain_num_steps:
+            return 0.0
+        riser = start + completed * depth
+        base_h = completed * height
+        x0 = riser - radius - approach
+        x_progress = np.clip((centers[:, 0] - x0) / (depth + radius + approach), 0.0, 1.0)
+        near_riser = np.clip((centers[:, 0] - x0) / approach, 0.0, 1.0)
+        lift_progress = np.clip((centers[:, 2] - base_h - radius) / max(height, 1e-6),
+                                0.0, 1.0)
+        wheel_progress = np.maximum(x_progress, near_riser * lift_progress)
+        return float(rewards.stair_climb_potential_weight * np.mean(wheel_progress))
 
     def _advance_jump_phase(self) -> None:
         if self.jump_phase == 0:
@@ -1016,25 +1817,162 @@ class UZ05Env(gym.Env):
         return terms
 
     def _simple_reward(self, control, action, terminated, stage=None):
-        from .simple_rewards import tracking_terms
+        from .simple_rewards import leg_rise_terms, motion_transient_terms, tracking_terms
         stage = stage or self.stage
         sim = self.sim
         rpy = Rotation.from_quat([sim.base_quat[1],sim.base_quat[2],sim.base_quat[3],sim.base_quat[0]]).as_euler('xyz')
         delta = np.asarray(action)-self.previous_action
         delta[2:] = np.arctan2(np.sin(np.pi*delta[2:]),np.cos(np.pi*delta[2:]))/np.pi
         heading = self._heading_error() if abs(self.command[2]) <= .01 else 0.
-        stop_distance = float(np.linalg.norm(sim.base_pos[:2]-self.hold_xy)) if not self.command_active else 0.
+        hold = (abs(self.command[0]) <= .01 if stage.simple_reward_profile == 'bounded_upright'
+                else not self.command_active)
+        stop_distance = float(np.linalg.norm(sim.base_pos[:2]-self.hold_xy)) if hold else 0.
         pitch_error = (self._support_diag['support_pitch_error_rad']
                        if stage.simple_pitch_reference == 'support' else float(rpy[1]))
-        height = float(self._raw_cache['base_height_rel'][0])
+        in_place_spin = abs(float(self.command[2])) > 0.5 and abs(float(self.command[0])) <= 0.01
+        if stage.simple_pitch_reference=='acceleration':
+            if in_place_spin:
+                reference = 0.0
+            else:
+                reference=(self._coordination_applied_reference[1] if coordination_observable(stage)
+                           else self._coordination_pitch_ref)
+            pitch_error=float(rpy[1])-reference
+        height = self._reward_base_height(stage)
+        p=precision_rewards_for_stage(stage,self.params)
+        world_velocity = sim.base_lin_vel_world
+        body_velocity = sim.body_frame(world_velocity)
+        omega = sim.body_frame(sim.base_ang_vel_world)
+        pitch_rate = np.cos(rpy[0])*omega[1]-np.sin(rpy[0])*omega[2]
+        rate_error=0.
+        tracking_goal=float(self.command[0])
+        if measured_coordination(stage):
+            if not self.command_active:
+                tracking_goal=self._applied_hold_return_goal
+            target_pitch_ref = 0.0 if in_place_spin else self._coordination_applied_reference[1]
+            desired_rate=np.clip((target_pitch_ref-self._coordination_applied_pitch)/
+                p.pitch_response_s,-p.pitch_rate_limit_rad_s,p.pitch_rate_limit_rad_s)
+            rate_error=float(pitch_rate-desired_rate)
         self._tracking_quality = 1.0  # No posture/geometry multiplication of task reward.
-        return tracking_terms(precision_rewards_for_stage(stage,self.params),
-            vx_error=float(sim.body_frame(sim.base_lin_vel_world)[0]-self.command[0]),
-            yaw_rate_error=float(sim.body_frame(sim.base_ang_vel_world)[2]-self.command[2]),
+        leg_drop_diff = float(self._support_diag["leg_drop_difference_m"])
+        leg_length_diff = float(self._raw_cache["leg_length"][1] - self._raw_cache["leg_length"][0])
+        if getattr(p, 'terrain_adaptive_suspension', False) and sim.terrain.kind in ('complex', 'stairs', 'all'):
+            wpos = sim.data.site_xpos[sim.wheel_sites]
+            z_lr = sim.terrain_surface_height(wpos[:, 0], wpos[:, 1])
+            dz_ground = float(z_lr[1] - z_lr[0])
+            # When right wheel is higher (dz_ground > 0), keeping roll=0 requires right leg shorter by dz_ground.
+            leg_drop_diff -= dz_ground
+            leg_length_diff += dz_ground
+        terms = tracking_terms(p,
+            vx_error=float(body_velocity[0]-tracking_goal),
+            yaw_rate_error=float(omega[2]-self.command[2]),
             height_error=height-self.command[3],roll=float(rpy[0]),pitch_error=pitch_error,
             heading_error=heading,stop_distance=stop_distance,action_delta=delta,
             terminated=terminated,axle_offset=self._support_diag['axle_line_offset_m'],
-            axle_enabled=stage.simple_axle_cost,dt=self.params.control_dt)
+            axle_enabled=stage.simple_axle_cost,dt=self.params.control_dt,
+            wheel_support=float(np.mean(self._raw_cache['contact_flag'][:2])),
+            vertical_velocity=float(world_velocity[2]),
+            command_vx=float(self.command[0]),
+            lateral_velocity=float(body_velocity[1]),
+            tilt_rate_sq=float(np.square(omega[:2]).sum()),
+            support_common_x=.5*(self._support_diag["wheel_fore_aft_left_m"]+
+                                  self._support_diag["wheel_fore_aft_right_m"]),
+            leg_drop_difference=leg_drop_diff,
+            leg_length_difference=leg_length_diff,
+            fore_aft_offsets=np.array([self._support_diag['wheel_fore_aft_left_m'],
+                                       self._support_diag['wheel_fore_aft_right_m']]),
+            joint_velocity=sim.joint_velocities(),
+            command_age_s=self._coordination_command_age_s,
+            command_yaw_rate=float(self.command[2]),
+            command_height_m=float(self.command[3]),
+            command_reference_settled=bool(np.allclose(self.command[[0,2]],
+                self.command_target[[0,2]],atol=1e-9,rtol=0.)),
+            straight_active=bool(self._straight_active),
+            straight_lateral_velocity=self._straight_lateral_velocity(),
+            pitch_rate_error=rate_error,
+            base_pitch=float(rpy[1]),
+            wheel_velocities=sim.wheel_velocities())
+        if (hasattr(p, 'rise_pitch_weight') and self._body_ground_start and not self.command_active
+                and self.steps * self.params.control_dt <= stage.standup_contact_grace_s):
+            terms.update(leg_rise_terms(
+                p, base_pitch=float(rpy[1]), tilt_lift=sim.wheel_support_lift_from_tilt(),
+                wheel_contact=self._raw_cache['contact_flag'][:2] > .5, dt=self.params.control_dt,
+                planar_speed=float(np.linalg.norm(world_velocity[:2])),
+                vertical_speed=float(world_velocity[2]), pitch_rate=float(pitch_rate)))
+        if hasattr(p, 'transient_settle_s') and self._vx_transition is not None:
+            start, initial_vx = self._vx_transition
+            target_vx = float(self.command_target[0])
+            reference_vx = float(self.command[0])
+            ramp_s = abs(target_vx - initial_vx) / stage.command_slew_rate_m_s2
+            if (self.steps - start) * self.params.control_dt <= ramp_s + p.transient_settle_s:
+                contacts = self._raw_cache['contact_flag']
+                band = vx_transient_band(initial_vx, target_vx)
+                if abs(reference_vx - target_vx) <= 1e-9:
+                    band = .05*abs(target_vx) if target_vx else .02
+                terms.update(motion_transient_terms(
+                    p, vx_error=body_velocity[0]-reference_vx, vx_band=band,
+                    height_error=height-self.command[3], pitch=float(rpy[1]),
+                    dual_support=bool(np.all(contacts[:2] > .5) and contacts[2] < .5),
+                    dt=self.params.control_dt))
+        if stage.terrain in ("stairs", "all") and not self._stairs_flat_episode and self.reward_flags.get("terrain", False):
+            climbing_speed_band = (stage.stair_speed_band_min_fraction > 0
+                and self.command[0] > .01
+                and self._stairs_attempt_start_step is not None
+                and self._stairs_completed_steps < stage.terrain_num_steps)
+            if climbing_speed_band:
+                from .simple_rewards import stair_speed_error
+                error = stair_speed_error(float(self.command[0]),
+                    float(sim.body_frame(sim.base_lin_vel_world)[0]),
+                    stage.stair_speed_band_min_fraction)
+                # During the bounded attempt, slow forward motion is allowed.
+                # Overspeed/reverse retain a gradient; posture and height stay
+                # independent. Neither observations nor commands are rewritten.
+                terms['track_vx'] = p.vx_weight * float(np.exp(-error/p.vx_scale_m_s)) * self.params.control_dt
+                if stage.stair_zero_stall_speed_reward:
+                    from .simple_rewards import stair_speed_fraction
+                    terms['track_vx'] = p.vx_weight * self.params.control_dt * stair_speed_fraction(
+                        float(self.command[0]), float(sim.body_frame(sim.base_lin_vel_world)[0]),
+                        stage.stair_speed_band_min_fraction, p.vx_scale_m_s)
+                if 'steady_straight_vx' in terms:
+                    terms['steady_straight_vx'] = 0.0
+            wrong_dir = float(getattr(p, 'stair_wrong_direction_weight', 0.0))
+            if wrong_dir > 0.0 and self.command[0] > 0.10 and body_velocity[0] < 0.0:
+                terms['stair_wrong_direction'] = -wrong_dir * float(-body_velocity[0]) * self.params.control_dt
+            # Keep the task outcome tied to forward progress; contact state is
+            # used only to identify a sustained stall, never a prescribed pose.
+            if self._stairs_descend_episode:
+                dx = (max(0.0, self._stairs_x_before - float(sim.base_pos[0]))
+                      if self.command[0] > 0.01 else 0.0)
+            else:
+                dx = (max(0.0, float(sim.base_pos[0]) - self._stairs_x_before)
+                      if self.command[0] > 0.01 else 0.0)
+            terrain_weights = self.params.rewards
+            terms["terrain_progress"] = terrain_weights.terrain_progress * dx
+            terms["front_wheel_height"] = 0.0
+            wheel_step, _, body_step = sim.stair_contact_state()
+            terms['stair_body_contact'] = (-getattr(p, 'stair_body_contact_cost_weight', 0.)
+                * float(body_step > .5) * self.params.control_dt)
+            obstacle_contact = bool(np.any(wheel_step > .5) or body_step > .5)
+            self._stairs_obstacle_contact_s = (
+                self._stairs_obstacle_contact_s + self.params.control_dt
+                if obstacle_contact else 0.0)
+            forward_speed = float(sim.body_frame(sim.base_lin_vel_world)[0])
+            stall_target = ((stage.stair_speed_band_min_fraction if climbing_speed_band else .5)
+                            * self.command[0])
+            stall_fraction = float(np.clip(
+                (stall_target - forward_speed) / max(stall_target, 1e-6),
+                0.0, 1.0)) if self.command[0] > .01 else 0.0
+            terms["stair_contact_stall"] = (
+                -p.stair_stall_cost_weight * stall_fraction
+                * self.params.control_dt
+                if obstacle_contact
+                and self._stairs_obstacle_contact_s >= p.stair_stall_grace_s
+                else 0.0)
+        wheel_accel_w = float(getattr(p, 'wheel_accel_weight', 0.0))
+        if wheel_accel_w > 0.0 and 'wheel_acceleration_samples' in control:
+            scale = float(getattr(p, 'wheel_accel_scale_rad_s2', 180.0))
+            sq = np.square(control['wheel_acceleration_samples'] / scale)
+            terms['wheel_accel'] = -wheel_accel_w * float(np.mean(sq / (1.0 + sq))) * self.params.control_dt
+        return terms
 
     def _reward(self, control: dict, state: dict, action: np.ndarray,
                 terminated: bool) -> tuple[float, dict[str, float]]:
@@ -1437,6 +2375,142 @@ class UZ05Env(gym.Env):
     # ==================================================================
     # 终止
     # ==================================================================
+    def _reset_stair_load(self):
+        self._stair_load_samples = deque(maxlen=max(1, int(np.ceil(
+            self.stage.stair_load_baseline_s / self.params.control_dt))))
+        self._stair_load_terrain_seen = False
+        self._stair_load_contact_seen = False
+        self._stair_load_start_step = None
+        self._stair_load_recovery_steps = 0
+        self._stair_load_elapsed_s = 0.0
+        self._stair_load_anomaly = False
+        self._stair_load_baseline = None
+        self._stair_load_threshold = None
+        self._stair_load_landing_step = None
+
+    def _update_stair_load(self, control):
+        """Training-only load detector; never changes commands or PPO actions."""
+        stage = self.stage
+        if stage.terrain not in ('stairs', 'all') or stage.stair_load_timeout_s <= 0:
+            return
+        dt = self.params.control_dt
+        leg = control.get('motor_leg_torque_samples', control['leg_torque'][None, :])
+        currents = control.get('motor_wheel_current_samples', control['wheel_current'][None, :])
+        wheel = self.actuators.wheel.torque_from_current(currents)
+        limits = np.array([self.params.joint.torque_limit]*4 +
+                          [self.params.wheel.joint_torque_limit]*2)
+        # RMS of actual substep torques: sign reversals must not cancel load.
+        load = np.sqrt(np.mean(np.square(np.concatenate((leg, wheel), axis=1)), axis=0)) / limits
+        self._stair_load_terrain_seen |= bool(np.any(self._raw_cache['terrain_scan'] > .005))
+        wheel_contact, wheel_top, body_contact = self.sim.stair_contact_state()
+        contact = bool(np.any(wheel_contact > .5) or body_contact > .5)
+        if (self._stair_load_terrain_seen and contact and
+                self._stairs_completed_steps < stage.terrain_num_steps):
+            self._stair_load_contact_seen = True
+        if not self._stair_load_contact_seen:
+            if not contact and self.steps * dt >= stage.stair_load_warmup_s:
+                self._stair_load_samples.append(load.copy())
+            return
+        if self._stair_load_baseline is None:
+            if len(self._stair_load_samples) < self._stair_load_samples.maxlen:
+                return  # _termination reports missing calibration explicitly.
+            samples = np.asarray(self._stair_load_samples)
+            self._stair_load_baseline = samples.mean(axis=0)
+            self._stair_load_threshold = np.maximum(stage.stair_load_threshold_fraction,
+                                                   stage.stair_load_sigma * samples.std(axis=0))
+        self._stair_load_anomaly = bool(np.any(
+            np.abs(load - self._stair_load_baseline) > self._stair_load_threshold))
+        if self._stair_load_anomaly:
+            self._stair_load_recovery_steps = 0
+            if self._stair_load_start_step is None:
+                self._stair_load_start_step = self.steps
+        elif self._stair_load_start_step is not None:
+            self._stair_load_recovery_steps += 1
+            if self._stair_load_recovery_steps * dt + 1e-9 >= stage.stair_load_recovery_s:
+                self._stair_load_start_step = None
+                self._stair_load_recovery_steps = 0
+        self._stair_load_elapsed_s = (0.0 if self._stair_load_start_step is None else
+            (self.steps - self._stair_load_start_step) * dt)
+        if (self._stair_load_start_step is not None and self._stair_load_landing_step is None
+                and stage.stair_load_landing_grace_s > 0 and np.all(wheel_top > .5)):
+            centers = self.sim.data.site_xpos[self.sim.wheel_sites]
+            level = max(1, self._stairs_completed_steps)
+            riser = stage.terrain_start_x_m + (level-1)*stage.terrain_step_depth_m
+            if (np.all(centers[:, 0] >= riser)
+                    and np.all(centers[:, 2] >= level*stage.terrain_step_height_m
+                               + self.sim.wheel_radius - .015)):
+                # One grant per episode, only for this unresolved load event.
+                self._stair_load_landing_step = self.steps
+
+    def _stair_load_deadline_s(self):
+        grace = (self.stage.stair_load_landing_grace_s
+                 if self._stair_load_start_step is not None
+                 and self._stair_load_landing_step is not None
+                 and self._stair_load_start_step <= self._stair_load_landing_step else 0.)
+        return self.stage.stair_load_timeout_s + grace
+
+    def _stair_timeout_reason(self) -> str | None:
+        """Latch each riser/ledge attempt; backing away cannot renew its deadline."""
+        stage = self.stage
+        if (stage.terrain not in ('stairs', 'all') or stage.stair_attempt_timeout_s <= 0
+                or self._stairs_flat_episode
+                or self._stairs_completed_steps >= stage.terrain_num_steps
+                or self.command_target[0] <= .01):
+            return None
+        sim = self.sim
+        centers = sim.data.site_xpos[sim.wheel_sites]
+        if self._stairs_descend_episode:
+            ledge = (stage.terrain_start_x_m
+                     + (stage.terrain_num_steps - 1 - self._stairs_completed_steps) * stage.terrain_step_depth_m)
+            lower_h = (stage.terrain_num_steps - self._stairs_completed_steps - 1) * stage.terrain_step_height_m
+            contacts = self._raw_cache.get("contact_flag", np.zeros(3))
+            if (np.all(contacts[:2] > .5)
+                    and np.all(centers[:, 0] <= ledge - sim.wheel_radius)
+                    and np.all(centers[:, 2] <= lower_h + sim.wheel_radius + .03)):
+                self._stairs_completed_steps += 1
+                self._stairs_attempt_start_step = None
+                self._stairs_last_completion_step = self.steps
+                return None
+            if self._stairs_attempt_start_step is None:
+                if np.any(centers[:, 0] <= ledge + 2 * sim.wheel_radius):
+                    self._stairs_attempt_start_step = self.steps
+            if self._stairs_attempt_start_step is not None:
+                elapsed = (self.steps - self._stairs_attempt_start_step) * self.params.control_dt
+                if elapsed + 1e-9 >= stage.stair_attempt_timeout_s:
+                    return 'stair_attempt_timeout'
+            elif (stage.stair_approach_timeout_s > 0 and
+                  (self.steps - self._stairs_last_completion_step) * self.params.control_dt
+                  + 1e-9 >= stage.stair_approach_timeout_s):
+                return 'stair_approach_timeout'
+            return None
+        riser = stage.terrain_start_x_m + self._stairs_completed_steps * stage.terrain_step_depth_m
+        top_height = (self._stairs_completed_steps + 1) * stage.terrain_step_height_m
+        wheel_contact, wheel_top, body_contact = sim.stair_contact_state()
+        # Actual support and both wheel centers above/beyond this riser are
+        # required; a jump or chassis contact alone cannot mark it complete.
+        if (np.all(wheel_top > .5)
+                and np.all(centers[:, 0] >= riser + sim.wheel_radius)
+                and np.all(centers[:, 2] >= top_height + sim.wheel_radius - .015)):
+            self._stairs_completed_steps += 1
+            self._stairs_attempt_start_step = None
+            self._stairs_last_completion_step = self.steps
+            return None
+        if self._stairs_attempt_start_step is None:
+            if (np.any(centers[:, 0] >= riser - 2 * sim.wheel_radius)
+                    or np.any(wheel_contact > .5) or body_contact > .5):
+                self._stairs_attempt_start_step = self.steps
+        if stage.stair_load_timeout_s > 0:
+            return None  # This stage uses load recovery, not a fixed attempt deadline.
+        if self._stairs_attempt_start_step is not None:
+            elapsed = (self.steps - self._stairs_attempt_start_step) * self.params.control_dt
+            if elapsed + 1e-9 >= stage.stair_attempt_timeout_s:
+                return 'stair_attempt_timeout'
+        elif (stage.stair_approach_timeout_s > 0 and
+              (self.steps - self._stairs_last_completion_step) * self.params.control_dt
+              + 1e-9 >= stage.stair_approach_timeout_s):
+            return 'stair_approach_timeout'
+        return None
+
     def _termination(self) -> tuple[bool, bool, str]:
         sim = self.sim
         rpy = Rotation.from_quat(
@@ -1445,6 +2519,14 @@ class UZ05Env(gym.Env):
         tilt = max(abs(float(rpy[0])), abs(float(rpy[1])))
         reachable_height = self.params.robot.leg_length_min * 0.6
         reasons: list[str] = []
+        if self.stage.stair_load_timeout_s > 0:
+            if self._stair_load_contact_seen and self._stair_load_baseline is None:
+                reasons.append('stair_load_baseline_unavailable')
+            elif self._stair_load_elapsed_s + 1e-9 >= self._stair_load_deadline_s():
+                reasons.append('stair_load_timeout')
+        stair_timeout = self._stair_timeout_reason()
+        if stair_timeout:
+            reasons.append(stair_timeout)
 
         # Keep the positive and negative boundary identical despite Euler-angle
         # floating-point roundoff at exactly the configured limit.
@@ -1459,12 +2541,32 @@ class UZ05Env(gym.Env):
         # just inside the angular limit. Require a few consecutive frames to
         # ignore one-step contact solver noise.
         if self.stage.name == "stand" or self.stage.continuous_position:
-            _, _, body_hit, _ = sim.contact_state(terrain_only=self.stage.robust_support)
+            if self.stage.terrain == "stairs":
+                # Chassis contact with the step is an intentional support
+                # phase; only chassis-ground contact remains a fall condition.
+                body_hit = float(sim.body_contact_with((sim.ground_geom,)))
+            elif self.stage.terrain == "all":
+                # On stairs episodes, chassis-step contact is allowed; on complex-terrain
+                # episodes, chassis contact with the hfield or ground is a fall.
+                body_hit = float(sim.body_contact_with(
+                    (sim.ground_geom, sim.hfield_geom) if self._stairs_flat_episode and sim.hfield_geom >= 0
+                    else (sim.ground_geom,)
+                ))
+            else:
+                _, _, body_hit, _ = sim.contact_state(terrain_only=self.stage.robust_support)
+            if (self._body_ground_start and not self._standup_complete
+                    and body_hit < .5 and self._reward_base_height() >= self.command[3] - .02):
+                self._standup_complete = True
+            contact_grace = (self._body_ground_start and not self._standup_complete
+                             and self.steps * self.params.control_dt < self.stage.standup_contact_grace_s)
             self.body_contact_exceed_steps = (
-                self.body_contact_exceed_steps + 1 if body_hit > 0.5 else 0
+                self.body_contact_exceed_steps + 1 if body_hit > 0.5 and not contact_grace else 0
             )
             if self.body_contact_exceed_steps >= 3:
                 reasons.append("body_contact")
+            if (self._body_ground_start and not self._standup_complete
+                    and self.steps * self.params.control_dt >= self.stage.standup_contact_grace_s):
+                reasons.append("standup_timeout")
         else:
             self.body_contact_exceed_steps = 0
 
@@ -1472,9 +2574,15 @@ class UZ05Env(gym.Env):
             stance = sim.wheel_stance()
             invalid = (stance["wheel_stagger_m"] > self.stage.wheel_stagger_limit_m
                        or stance["wheel_offset_max_m"] > self.stage.wheel_offset_limit_m)
+            stance_grace_steps = (
+                max(self.stage.stance_reset_grace_steps,
+                    int(round(self.stage.standup_contact_grace_s / self.params.control_dt)))
+                if self._body_ground_start and not self._standup_complete
+                else self.stage.stance_reset_grace_steps
+            )
             self.stance_invalid_steps = (
                 self.stance_invalid_steps + 1
-                if invalid and self.steps > self.stage.stance_reset_grace_steps else 0
+                if invalid and self.steps > stance_grace_steps else 0
             )
             if self.stance_invalid_steps >= self.stage.stance_invalid_hold_steps:
                 reasons.append("wheel_stance_limit")
@@ -1494,8 +2602,23 @@ class UZ05Env(gym.Env):
             reasons.append("drift_limit")
 
         lin_vel_body = sim.body_frame(sim.base_lin_vel_world)
-        if abs(float(lin_vel_body[1])) > self.params.terminate_lateral_vel:
-            reasons.append("lateral_velocity_limit")
+        lat_speed = abs(float(lin_vel_body[1]))
+        if self._stairs_descend_episode or (
+                sim.terrain.kind in ("complex", "all") and sim.terrain_kind_active != "flat"):
+            # Asymmetric single-wheel step drops and rough/washboard/side-slope
+            # traversals create brief 1-3 frame lateral contact impulses (~0.8-1.1 m/s).
+            # Require 6 consecutive frames (48 ms) above 0.80 m/s—or an immediate
+            # severe >1.35 m/s spike—so PPO can experience and learn recovery.
+            self.lateral_vel_exceed_steps = (
+                self.lateral_vel_exceed_steps + 1
+                if lat_speed > self.params.terminate_lateral_vel else 0
+            )
+            if lat_speed > 1.35 or self.lateral_vel_exceed_steps >= 6:
+                reasons.append("lateral_velocity_limit")
+        else:
+            self.lateral_vel_exceed_steps = 0
+            if lat_speed > self.params.terminate_lateral_vel:
+                reasons.append("lateral_velocity_limit")
 
         terminated = len(reasons) > 0
         truncated = self.steps >= self.stage.episode_steps

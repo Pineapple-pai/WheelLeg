@@ -5,8 +5,6 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from contextlib import redirect_stdout
-import io
 
 import numpy as np
 
@@ -15,7 +13,10 @@ from uz05.env import UZ05Env
 from uz05.spec import (STAGE_BY_NAME, SimpleTrackingRewards, TightTrackingRewards,
                        TightSurvivalRewards, ResponsiveSimpleRewards, ResponsiveSurvivalRewards)
 from uz05.simple_rewards import tracking_terms
-from compare_simple_rewards import ARMS
+ARMS = {'legacy': 'joint_tracking_v15', 'minimal': 'joint_tracking_simple',
+        'minimal_axle': 'joint_tracking_simple_axle',
+        'support': 'joint_tracking_simple_support',
+        'support_axle': 'joint_tracking_simple_support_axle'}
 
 
 class SimpleRewardTest(unittest.TestCase):
@@ -113,18 +114,6 @@ class SimpleRewardTest(unittest.TestCase):
         far=np.array([0,0,0,0,0,0])
         self.assertGreater(e._simple_reward({},near,False)['action_smoothness'],
                            e._simple_reward({},far,False)['action_smoothness'])
-
-    def test_plan_can_be_reviewed_repeatedly_without_starting_training(self):
-        from compare_simple_rewards import ROOT, main
-        (ROOT/'logs').mkdir(parents=True,exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='simple_plan_test_',dir=ROOT/'logs') as folder:
-            argv=['compare_simple_rewards.py','--from-scratch','--arms','minimal',
-                  '--seeds','0','--name',Path(folder).name]
-            with patch.object(sys,'argv',argv),redirect_stdout(io.StringIO()):
-                main()
-                before=(Path(folder)/'manifest.json').read_text()
-                main()
-                self.assertEqual((Path(folder)/'manifest.json').read_text(),before)
 
     def test_tight_velocity_keeps_far_error_slope_and_isolates_failure_cost(self):
         def score(p,error,failed=False):

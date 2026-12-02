@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import math
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -29,10 +30,14 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ORIGINAL_MODEL_XML = REPO_ROOT / "models" / "uz05_20261104" / "uz05_rl.xml"
-DEFAULT_MODEL_XML = REPO_ROOT / "models" / "uz05_20261105_armature001" / "uz05_rl.xml"
+DEFAULT_MODEL_XML = REPO_ROOT / "models" / "uz05_20261107_radius060" / "uz05_rl.xml"
 # Resolved before worker imports, so spawned training environments use the same model.
 # Keep the legacy XML immutable for historical checkpoint reproduction.
 MODEL_XML = Path(os.environ.get("UZ05_MODEL_XML", str(DEFAULT_MODEL_XML))).expanduser().resolve()
+# Keep geometry metadata consistent when explicitly selecting historical plants.
+MODEL_WHEEL_RADIUS = float(ET.parse(MODEL_XML).find(
+    ".//geom[@name='left_wheel_collision']"
+).get("size").split()[0])
 MESH_DIR = Path(os.environ.get(
     "UZ05_MESH_DIR", str(ORIGINAL_MODEL_XML.parent / "meshes" / "stl")
 )).expanduser()
@@ -40,7 +45,93 @@ MESH_DIR = Path(os.environ.get(
 # --------------------------------------------------------------------------
 # 能力（按训练顺序）
 # --------------------------------------------------------------------------
+# speed160 keeps the same task shape with a 1.6 m/s / 0.75 rad/s envelope;
+# it carries its own name because the domain, not the reward, is the change.
+MOTION_REFINE_STAGES = {'yaw':'joint_tracking_phase_motion_refine_yaw120',
+                        'leg':'joint_tracking_phase_motion_refine_leg120',
+                        'joint':'joint_tracking_phase_motion_refine_joint120',
+                        'plateau':'joint_tracking_phase_motion_refine_plateau120',
+                        'speed160':'joint_tracking_phase_motion_refine_speed160',
+                        'priority160':'joint_tracking_phase_motion_refine_priority160',
+                        'height160':'joint_tracking_phase_motion_refine_height160',
+                        'heightlite160':'joint_tracking_phase_motion_refine_heightlite160',
+                        'heightzero160':'joint_tracking_phase_motion_refine_heightzero160',
+                        'heightprogress160':'joint_tracking_phase_motion_refine_heightprogress160',
+                        'jointmotion160':'joint_tracking_phase_motion_refine_jointmotion160',
+                        'jointmotionstrong160':'joint_tracking_phase_motion_refine_jointmotionstrong160',
+                        'jointtarget160':'joint_tracking_phase_motion_refine_jointtarget160',
+                        'standup160':'joint_tracking_phase_motion_refine_standup160',
+                        'standup160_memory8':'joint_tracking_phase_motion_refine_standup160_memory8',
+                        'standup160_memory8_fast':'joint_tracking_phase_motion_refine_standup160_memory8_fast',
+                        'standup160_memory8_terrain_l1':'joint_tracking_phase_motion_refine_standup160_memory8_terrain_l1',
+                        'standup160_memory8_terrain_l2':'joint_tracking_phase_motion_refine_standup160_memory8_terrain_l2',
+                        'standup160_memory8_terrain_l3':'joint_tracking_phase_motion_refine_standup160_memory8_terrain_l3',
+                        'standup160_memory8_stairs_l1':'joint_tracking_phase_motion_refine_standup160_memory8_stairs_l1',
+                        'standup160_memory8_stairs_l2':'joint_tracking_phase_motion_refine_standup160_memory8_stairs_l2',
+                        'standup160_memory8_stairs_l3':'joint_tracking_phase_motion_refine_standup160_memory8_stairs_l3',
+                        'standup160_memory8_stairs_l4':'joint_tracking_phase_motion_refine_standup160_memory8_stairs_l4',
+                        'standup160_memory8_stairs20_l1':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l1',
+                        'standup160_memory8_stairs20_l2':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l2',
+                        'standup160_memory8_stairs20_l3':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l3',
+                        'standup160_memory8_stairs20_l4':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l4',
+                        'standup160_memory8_stairs20_l4_soft':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l4_soft',
+                        'standup160_memory8_stairs20_l4_soft45':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l4_soft45',
+                        'standup160_memory8_stairs20_l4_slew':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l4_slew',
+                        'standup160_memory8_stairs20_l4_allinone':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l4_allinone',
+                        'standup160_memory8_stairs20_l6_allinone':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l6_allinone',
+                        'standup160_memory8_allterrain_l6_allinone':'joint_tracking_phase_motion_refine_standup160_memory8_allterrain_l6_allinone',
+                        'standup160_memory8_stairs20_l6_allinone_h14':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l6_allinone_h14',
+                        'standup160_memory8_stairs20_l8_allinone':'joint_tracking_phase_motion_refine_standup160_memory8_stairs20_l8_allinone',
+                        'stairs_memory4_3cm':'joint_tracking_phase_motion_refine_stairs_memory4_3cm',
+                        'stairs_memory4_3cm_speedband':'joint_tracking_phase_motion_refine_stairs_memory4_3cm_speedband',
+                        'stairs_memory4_3cm_terrain':'joint_tracking_phase_motion_refine_stairs_memory4_3cm_terrain',
+                        'stairs_memory4_3cm_terrain_load':'joint_tracking_phase_motion_refine_stairs_memory4_3cm_terrain_load',
+                        'stairs_memory4_3cm_clearance':'joint_tracking_phase_motion_refine_stairs_memory4_3cm_clearance',
+                        'stairs_memory4_3cm_progress':'joint_tracking_phase_motion_refine_stairs_memory4_3cm_progress',
+                        'stairs_memory4_3cm_antiwindup':'joint_tracking_phase_motion_refine_stairs_memory4_3cm_antiwindup',
+                        'stairs_memory4_5cm_terrain':'joint_tracking_phase_motion_refine_stairs_memory4_5cm_terrain',
+                        'stairs_memory4_10cm_terrain':'joint_tracking_phase_motion_refine_stairs_memory4_10cm_terrain',
+                        'stairs_memory4_15cm_terrain':'joint_tracking_phase_motion_refine_stairs_memory4_15cm_terrain',
+                        'stairs_memory4_20cm_terrain':'joint_tracking_phase_motion_refine_stairs_memory4_20cm_terrain',
+                        'stairs_memory4_5cm':'joint_tracking_phase_motion_refine_stairs_memory4_5cm',
+                        'stairs_memory4_10cm':'joint_tracking_phase_motion_refine_stairs_memory4_10cm',
+                        'stairs_memory4_15cm':'joint_tracking_phase_motion_refine_stairs_memory4_15cm',
+                        'stairs_memory4_20cm':'joint_tracking_phase_motion_refine_stairs_memory4_20cm',
+                        'stairs_memory4':'joint_tracking_phase_motion_refine_stairs_memory4',
+                        'leg160':'joint_tracking_phase_motion_refine_leg160'}
 CAPABILITY_ORDER = (
+    *MOTION_REFINE_STAGES.values(),
+    "joint_tracking_phase_balance",
+    "joint_tracking_phase_move",
+    "joint_tracking_phase_drive",
+    "joint_tracking_phase_track",
+    "joint_tracking_phase_recover",
+    "joint_tracking_phase_standup",
+    "joint_tracking_phase_switch",
+    "joint_tracking_phase_coordinate",
+    "joint_tracking_phase_coordinate_refine",
+    "joint_tracking_phase_pose_fresh",
+    "joint_tracking_phase_pose_repair",
+    "joint_tracking_phase_pose_control",
+    "joint_tracking_phase_speed_track",
+    "joint_tracking_phase_speed_expand",
+    "joint_tracking_phase_motion_noise120",
+    "joint_tracking_phase_motion_support120",
+    "joint_tracking_phase_stance_repair120",
+    "joint_tracking_phase_motion_expand200",
+    "joint_tracking_phase_speed_quality_repair120",
+    "joint_tracking_phase_speed_quality_repair150",
+    "joint_tracking_phase_speed_quality120",
+    "joint_tracking_phase_speed_quality150",
+    "joint_tracking_phase_speed_recover",
+    "joint_tracking_phase_refine",
+    "joint_tracking_all_commands_v6",
+    "joint_tracking_all_commands_v5",
+    "joint_tracking_all_commands_v4",
+    "joint_tracking_all_commands_v3",
+    "joint_tracking_all_commands_v2",
+    "joint_tracking_all_commands_coordinated",
+    "joint_tracking_all_commands",
     "joint_tracking_startup_precision_fine",  # PPO-only tighter velocity objective
     "joint_tracking_startup_precision",  # 基础阶段：单项收紧速度误差尺度
     "joint_tracking_startup",  # 新模型：先学固定高度的站立与低速起步
@@ -106,6 +197,9 @@ class StageSpec:
     simple_pitch_reference: str = "zero"
     simple_axle_cost: bool = False
     simple_reward_profile: str = "baseline"
+    joint_target_lpf_hz: float = 0.0
+    joint_target_slew_rad_s: float = 0.0
+    wheel_target_lpf_hz: float = 0.0
     recovery_sampling: bool = False
     moving_start_probability: float = 0.0
     moving_start_speed_range: tuple[float, float] = (0.4, 2.0)
@@ -117,6 +211,12 @@ class StageSpec:
     wheel_velocity_scale_rad_s: float = 16.0
     wheel_action_std_init: float | None = None
     motor_substep_control: bool = False
+    wheel_conditional_integration: bool = False  # explicit simulation speed-loop experiment
+    yaw_slew_rate_rad_s2: float = 0.0
+    sensor_consistency_coef: float = 0.0
+    sensor_consistency_action_scale: float = .02
+    command_slew_rate_m_s2: float = 0.0
+    refresh_model_constants: bool = False
     long_command_prob: float = 0.0
     long_command_hold_steps: tuple[int, int] = (1500, 3000)
     tracking_upright_weight: float = 2.0
@@ -152,6 +252,13 @@ class StageSpec:
     init_height_offset: float = 0.0
     init_airborne_prob: float = 0.0
     init_airborne_height: tuple[float, float] = (0.0, 0.0)
+    # Recovery phase can mix validated low-crouch, wheel-supported starts with
+    # the ordinary reset distribution. Those episodes train a zero-speed stand.
+    init_low_crouch_probability: float = 0.0
+    init_body_ground_probability: float = 0.0
+    reset_support_hold_s: float = 0.0
+    standup_contact_grace_s: float = 0.0
+    standup_height_progress_cap: float = 0.0
     # 奖励组开关（对应 REWARD_GROUPS）
     reward_groups: tuple[str, ...] = ()
     # 终止
@@ -159,6 +266,26 @@ class StageSpec:
     tilt_limit_hold_steps: int = 0
     # 其它
     terrain: str = "flat"
+    complex_terrain_level: int = 0
+    terrain_step_height_m: float = 0.06
+    terrain_step_depth_m: float = 0.30
+    terrain_num_steps: int = 8
+    terrain_start_x_m: float = 0.8
+    stair_attempt_timeout_s: float = 0.0
+    stair_approach_timeout_s: float = 0.0
+    stair_descend_prob: float = 0.0
+    stair_speed_band_min_fraction: float = 0.0  # zero retains exact command tracking
+    stair_zero_stall_speed_reward: bool = False
+    terrain_height_reward_span_m: float = 0.0  # zero preserves legacy point-height reward
+    stair_load_timeout_s: float = 0.0
+    stair_load_baseline_s: float = .5
+    stair_load_warmup_s: float = .5
+    stair_load_threshold_fraction: float = .10
+    stair_load_sigma: float = 3.0
+    stair_load_recovery_s: float = .25
+    stair_load_landing_grace_s: float = 0.0
+    actor_history_frames: int = 1
+    mask_actor_terrain_preview: bool = False
     episode_steps: int = 1000
 
 
@@ -316,6 +443,354 @@ STAGES = (replace(_tight_base,name="joint_tracking_simple_responsive_survival",s
 STAGES = (replace(_tight_base,name="joint_tracking_simple_recovery",simple_reward_profile="responsive",
                   recovery_sampling=True, velocity_band_probabilities=(.15,.20,.20,.45),
                   long_command_prob=.10),) + STAGES
+_all_commands_base = next(stage for stage in STAGES if stage.name == "joint_tracking_v16")
+STAGES = (replace(_all_commands_base, name="joint_tracking_all_commands",
+                  simple_reward=True, simple_reward_profile="bounded",
+                  simple_pitch_reference="support", simple_axle_cost=True,
+                  moving_start_probability=0.0,
+                  init_tilt=0.03, init_tilt_rate=0.03, init_vel=0.02),) + STAGES
+STAGES = (replace(STAGES[0], name="joint_tracking_all_commands_coordinated",
+                  simple_reward_profile="coordinated"),) + STAGES
+STAGES = (replace(_all_commands_base, name="joint_tracking_all_commands_v2",
+                  simple_reward=True, simple_reward_profile="bounded_v3",
+                  simple_pitch_reference="support", simple_axle_cost=True,
+                  moving_start_probability=0.0,
+                  vx_range=(-1.0, 1.0), init_tilt=0.09,
+                  init_tilt_rate=0.03, init_vel=0.02),) + STAGES
+STAGES = (replace(STAGES[0], name="joint_tracking_all_commands_v3",
+                  long_command_prob=0.5, long_command_hold_steps=(1500, 3000)),) + STAGES
+STAGES = (replace(STAGES[0], name="joint_tracking_all_commands_v4",
+                  simple_reward_profile="bounded_upright",
+                  simple_pitch_reference="zero", init_tilt=0.02,
+                  vx_range=(-2.0, 2.0), wheel_action_std_init=0.08),) + STAGES
+STAGES = (replace(STAGES[0], name="joint_tracking_all_commands_v5"),) + STAGES
+STAGES = (replace(STAGES[0], name="joint_tracking_all_commands_v6",
+                  long_command_prob=1.0),) + STAGES
+_phase_base = STAGES[0]
+STAGES = (
+    replace(_phase_base, name="joint_tracking_phase_motion_noise120", simple_pitch_reference="acceleration",
+            vx_range=(-1.2,1.2), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.,
+            command_slew_rate_m_s2=.8, yaw_slew_rate_rad_s2=1.,
+            sensor_consistency_coef=.02, refresh_model_constants=True),
+) + tuple(
+    replace(_phase_base, name=f"joint_tracking_phase_{prefix}{suffix}", simple_pitch_reference="acceleration",
+            vx_range=(-cap,cap), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.,
+            command_slew_rate_m_s2=.8, refresh_model_constants=True)
+    for prefix in ("speed_quality","speed_quality_repair")
+    for suffix,cap in ((120,1.2),(150,1.5))
+) + (
+    replace(_phase_base, name="joint_tracking_phase_speed_recover", simple_pitch_reference="acceleration",
+            vx_range=(-.8,.8), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.,
+            command_slew_rate_m_s2=.4, refresh_model_constants=True),
+    replace(_phase_base, name="joint_tracking_phase_speed_expand", simple_pitch_reference="acceleration",
+            vx_range=(-1.5,1.5), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_speed_track", simple_pitch_reference="acceleration",
+            vx_range=(-.5,.5), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_pose_control", simple_pitch_reference="acceleration",
+            vx_range=(-.5,.5), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_pose_repair", simple_pitch_reference="acceleration",
+            vx_range=(-.5,.5), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_pose_fresh", simple_pitch_reference="acceleration",
+            vx_range=(-.5,.5), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_coordinate_refine", simple_pitch_reference="acceleration",
+            vx_range=(-.5,.5), yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_coordinate", simple_pitch_reference="acceleration",
+            vx_range=(-.5,.5),
+            yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_switch", vx_range=(-.5,.5),
+            yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_recover", vx_range=(-.5,.5),
+            yaw_range=(-.5,.5), base_height_range=(.27,.27),
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.,
+            init_low_crouch_probability=.5),
+    replace(_phase_base, name="joint_tracking_phase_standup", vx_range=(0.,0.),
+            yaw_range=(0.,0.), base_height_range=(.27,.27),
+            zero_command_prob=1., moving_start_probability=0.,
+            joint_target_lpf_hz=10., wheel_target_lpf_hz=12.,
+            init_body_ground_probability=1., reset_support_hold_s=0.,
+            standup_contact_grace_s=3.),
+    replace(_phase_base, name="joint_tracking_phase_balance", vx_range=(-.5,.5),
+            yaw_range=(-.5,.5)),
+    replace(_phase_base, name="joint_tracking_phase_move", joint_target_lpf_hz=10.,
+            wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_drive", joint_target_lpf_hz=10.,
+            wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_track", joint_target_lpf_hz=10.,
+            wheel_target_lpf_hz=12.),
+    replace(_phase_base, name="joint_tracking_phase_refine", joint_target_lpf_hz=10.,
+            wheel_target_lpf_hz=12.),
+) + STAGES
+# Same task/plant/interface as motion_noise; isolate support-cost shape.
+STAGES = (replace(next(s for s in STAGES if s.name == "joint_tracking_phase_motion_noise120"),
+                  name="joint_tracking_phase_motion_support120"),) + STAGES
+# User-requested combined expansion; historical stages remain frozen.
+STAGES = (replace(STAGES[0], name="joint_tracking_phase_motion_expand200",
+                  vx_range=(-2., 2.), yaw_range=(-1., 1.),
+                  base_height_range=(.24, .30), command_slew_rate_m_s2=1.),) + STAGES
+STAGES = (replace(next(s for s in STAGES if s.name == "joint_tracking_phase_motion_support120"),
+                  name="joint_tracking_phase_stance_repair120"),) + STAGES
+_REFINE_TEMPLATE = next(s for s in STAGES if s.name == "joint_tracking_phase_stance_repair120")
+_REFINE_DOMAINS = {key: dict(vx_range=(-1.6, 1.6), yaw_range=(-.75, .75),
+                           base_height_range=(.24, .30)) for key in ('speed160','priority160','height160','heightlite160','heightzero160','heightprogress160','jointmotion160','jointmotionstrong160','jointtarget160','standup160','standup160_memory8','standup160_memory8_fast','standup160_memory8_terrain_l1','standup160_memory8_terrain_l2','standup160_memory8_terrain_l3','standup160_memory8_stairs_l1','standup160_memory8_stairs_l2','standup160_memory8_stairs_l3','standup160_memory8_stairs_l4','standup160_memory8_stairs20_l1','standup160_memory8_stairs20_l2','standup160_memory8_stairs20_l3','standup160_memory8_stairs20_l4','standup160_memory8_stairs20_l4_soft','standup160_memory8_stairs20_l4_soft45','standup160_memory8_stairs20_l4_slew','standup160_memory8_stairs20_l4_allinone','standup160_memory8_stairs20_l6_allinone','standup160_memory8_allterrain_l6_allinone','standup160_memory8_stairs20_l6_allinone_h14','standup160_memory8_stairs20_l8_allinone','stairs_memory4','leg160')}
+_REFINE_DOMAINS['stairs_memory4'] = dict(vx_range=(.2, .6), yaw_range=(0., 0.),
+    base_height_range=(.24, .27), terrain='stairs', terrain_step_height_m=.20,
+    terrain_step_depth_m=1.00, terrain_num_steps=1, terrain_start_x_m=.8,
+    stair_attempt_timeout_s=4.0, stair_approach_timeout_s=8.0,
+    transition_tracking=False, actor_history_frames=4, mask_actor_terrain_preview=True,
+    zero_command_prob=0., reverse_prob=0., long_command_prob=1.,
+    long_command_hold_steps=(3000, 3001),
+    # Permit a transient climbing posture while preserving fall and ground-hit termination.
+    tilt_limit=1.0, tilt_limit_hold_steps=20,
+    # Relax stance-envelope termination, but retain a finite geometry guard.
+    wheel_stagger_limit_m=.25, wheel_offset_limit_m=.30,
+    stance_invalid_hold_steps=50)
+_STAIR_CURRICULUM_HEIGHTS = {
+    'stairs_memory4_3cm': .03,
+    'stairs_memory4_3cm_speedband': .03,
+    'stairs_memory4_3cm_terrain': .03,
+    'stairs_memory4_3cm_terrain_load': .03,
+    'stairs_memory4_3cm_clearance': .03,
+    'stairs_memory4_3cm_progress': .03,
+    'stairs_memory4_3cm_antiwindup': .03,
+    'stairs_memory4_5cm_terrain': .05,
+    'stairs_memory4_10cm_terrain': .10,
+    'stairs_memory4_15cm_terrain': .15,
+    'stairs_memory4_20cm_terrain': .20,
+    'stairs_memory4_5cm': .05,
+    'stairs_memory4_10cm': .10,
+    'stairs_memory4_15cm': .15,
+    'stairs_memory4_20cm': .20,
+}
+for _stair_key, _stair_height in _STAIR_CURRICULUM_HEIGHTS.items():
+    _REFINE_DOMAINS[_stair_key] = dict(
+        _REFINE_DOMAINS['stairs_memory4'], terrain_step_height_m=_stair_height)
+_REFINE_DOMAINS['stairs_memory4_3cm_speedband']['stair_speed_band_min_fraction'] = .2
+for _stair_key in _STAIR_CURRICULUM_HEIGHTS:
+    if _stair_key.endswith(('_terrain', '_terrain_load')):
+        _REFINE_DOMAINS[_stair_key].update(stair_speed_band_min_fraction=.2,
+                                        terrain_height_reward_span_m=.24)
+_REFINE_DOMAINS['stairs_memory4_3cm_terrain_load']['stair_load_timeout_s'] = 5.0
+_REFINE_DOMAINS['stairs_memory4_3cm_terrain_load']['stair_load_landing_grace_s'] = 3.0
+_REFINE_DOMAINS['stairs_memory4_3cm_clearance'] = dict(
+    _REFINE_DOMAINS['stairs_memory4_3cm_terrain_load'])
+_REFINE_DOMAINS['stairs_memory4_3cm_progress'] = dict(
+    _REFINE_DOMAINS['stairs_memory4_3cm_clearance'], stair_zero_stall_speed_reward=True)
+_REFINE_DOMAINS['stairs_memory4_3cm_antiwindup'] = dict(
+    _REFINE_DOMAINS['stairs_memory4_3cm_progress'], wheel_conditional_integration=True)
+# Keep the historical stage name as a 20 cm compatibility alias.
+_REFINE_DOMAINS['stairs_memory4'] = dict(
+    _REFINE_DOMAINS['stairs_memory4_20cm'])
+STAGES = tuple(replace(_REFINE_TEMPLATE, name=name, **_REFINE_DOMAINS.get(target, {}))
+               for target, name in MOTION_REFINE_STAGES.items()) + STAGES
+STAGES = tuple(replace(stage, reward_groups=tuple(dict.fromkeys((*stage.reward_groups, 'terrain'))))
+               if stage.name in (MOTION_REFINE_STAGES['stairs_memory4'],
+                                 *(MOTION_REFINE_STAGES[k] for k in _STAIR_CURRICULUM_HEIGHTS)) else stage
+               for stage in STAGES)
+STANDUP160_STAGES: tuple[str, ...] = (
+    MOTION_REFINE_STAGES['standup160'],
+    MOTION_REFINE_STAGES['standup160_memory8'],
+    MOTION_REFINE_STAGES['standup160_memory8_fast'],
+    MOTION_REFINE_STAGES['standup160_memory8_terrain_l1'],
+    MOTION_REFINE_STAGES['standup160_memory8_terrain_l2'],
+    MOTION_REFINE_STAGES['standup160_memory8_terrain_l3'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l1'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l2'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l3'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l4'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l1'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l2'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l3'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_soft'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_soft45'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_slew'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_allinone'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l6_allinone'],
+    MOTION_REFINE_STAGES['standup160_memory8_allterrain_l6_allinone'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l6_allinone_h14'],
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l8_allinone'],
+)
+_STANDUP160_STAIRS_BASE = dict(
+    terrain='stairs',
+    reward_groups=('terrain',),
+    vx_range=(.40, 1.00),
+    yaw_range=(0., 0.),
+    base_height_range=(.24, .28),
+    transition_tracking=False,
+    zero_command_prob=0.,
+    reverse_prob=0.,
+    long_command_prob=1.,
+    long_command_hold_steps=(3000, 3001),
+    init_body_ground_probability=0.,
+    terrain_step_depth_m=.45,
+    terrain_start_x_m=1.0,
+    terrain_height_reward_span_m=.24,
+    stair_speed_band_min_fraction=.20,
+    stair_zero_stall_speed_reward=True,
+    stair_attempt_timeout_s=4.5,
+    stair_approach_timeout_s=6.0,
+    tilt_limit=.95,
+    tilt_limit_hold_steps=20,
+    wheel_stagger_limit_m=.25,
+    wheel_offset_limit_m=.30,
+    stance_invalid_hold_steps=45,
+)
+_STANDUP160_STAIRS20_BASE = dict(
+    _STANDUP160_STAIRS_BASE,
+    base_height_range=(.33, .36),
+    terrain_step_depth_m=.60,
+    stair_speed_band_min_fraction=.15,
+    stair_attempt_timeout_s=5.0,
+    tilt_limit=.80,
+    tilt_limit_hold_steps=18,
+    wheel_stagger_limit_m=.18,
+    wheel_offset_limit_m=.26,
+    stance_invalid_hold_steps=60,
+)
+_STANDUP160_TERRAIN_OVERRIDES = {
+    MOTION_REFINE_STAGES['standup160_memory8_terrain_l1']: dict(
+        complex_terrain_level=1, terrain_height_reward_span_m=.20,
+        tilt_limit=.70, tilt_limit_hold_steps=8,
+        wheel_stagger_limit_m=.18, wheel_offset_limit_m=.24,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_terrain_l2']: dict(
+        complex_terrain_level=2, terrain_height_reward_span_m=.20,
+        tilt_limit=.78, tilt_limit_hold_steps=10,
+        wheel_stagger_limit_m=.20, wheel_offset_limit_m=.26,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_terrain_l3']: dict(
+        complex_terrain_level=3, terrain_height_reward_span_m=.20,
+        tilt_limit=.85, tilt_limit_hold_steps=12,
+        wheel_stagger_limit_m=.22, wheel_offset_limit_m=.28,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l1']: dict(
+        _STANDUP160_STAIRS_BASE, terrain_step_height_m=.03, terrain_num_steps=4,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l2']: dict(
+        _STANDUP160_STAIRS_BASE, terrain_step_height_m=.05, terrain_num_steps=5,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l3']: dict(
+        _STANDUP160_STAIRS_BASE, terrain_step_height_m=.07, terrain_num_steps=5,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs_l4']: dict(
+        _STANDUP160_STAIRS_BASE, terrain_step_height_m=.10, terrain_num_steps=5,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l1']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.10, terrain_num_steps=4,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l2']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.14, terrain_num_steps=4,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l3']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.17, terrain_num_steps=4,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.20, terrain_num_steps=4,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_soft']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.20, terrain_num_steps=4,
+        joint_target_lpf_hz=6.0,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_soft45']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.20, terrain_num_steps=4,
+        joint_target_lpf_hz=4.5,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_slew']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.20, terrain_num_steps=4,
+        joint_target_lpf_hz=6.0, joint_target_slew_rad_s=15.0,
+        init_body_ground_probability=.15,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l4_allinone']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.20, terrain_num_steps=4,
+        joint_target_lpf_hz=6.0, joint_target_slew_rad_s=15.0,
+        base_height_range=(.24, .36),
+        vx_range=(-1.0, 1.0),
+        yaw_range=(-.75, .75),
+        zero_command_prob=.20,
+        stair_descend_prob=.25,
+        long_command_prob=1.0,
+        init_body_ground_probability=.15,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l6_allinone']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.20, terrain_num_steps=6,
+        joint_target_lpf_hz=6.0, joint_target_slew_rad_s=15.0,
+        base_height_range=(.24, .36),
+        vx_range=(-2.0, 2.0),
+        yaw_range=(-10.0, 10.0),
+        zero_command_prob=.32,
+        stair_descend_prob=.38,
+        long_command_prob=1.0,
+        init_body_ground_probability=.15,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_allterrain_l6_allinone']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain='all', complex_terrain_level=2,
+        terrain_step_height_m=.20, terrain_num_steps=6,
+        terrain_height_reward_span_m=.20,
+        joint_target_lpf_hz=6.0, joint_target_slew_rad_s=15.0,
+        base_height_range=(.24, .36),
+        vx_range=(-2.0, 2.0),
+        yaw_range=(-10.0, 10.0),
+        zero_command_prob=.50,
+        stair_descend_prob=.32,
+        long_command_prob=1.0,
+        init_body_ground_probability=.12,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l6_allinone_h14']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.14, terrain_num_steps=6,
+        joint_target_lpf_hz=6.0, joint_target_slew_rad_s=15.0,
+        base_height_range=(.24, .36),
+        vx_range=(-1.0, 1.0),
+        yaw_range=(-.75, .75),
+        zero_command_prob=.25,
+        stair_descend_prob=.45,
+        long_command_prob=1.0,
+        init_body_ground_probability=.15,
+    ),
+    MOTION_REFINE_STAGES['standup160_memory8_stairs20_l8_allinone']: dict(
+        _STANDUP160_STAIRS20_BASE, terrain_step_height_m=.20, terrain_num_steps=8,
+        joint_target_lpf_hz=6.0, joint_target_slew_rad_s=15.0,
+        base_height_range=(.24, .36),
+        vx_range=(-1.0, 1.0),
+        yaw_range=(-.75, .75),
+        zero_command_prob=.27,
+        stair_descend_prob=.35,
+        long_command_prob=1.0,
+        init_body_ground_probability=.15,
+    ),
+}
+_STANDUP160_FAST_NAMES = (
+    MOTION_REFINE_STAGES['standup160_memory8_fast'],
+    *_STANDUP160_TERRAIN_OVERRIDES.keys(),
+)
+STAGES = tuple(replace(stage, **{
+                       'init_body_ground_probability': .5,
+                       'reset_support_hold_s': 0.,
+                       'standup_contact_grace_s': 3.,
+                       'stance_reset_grace_steps': 375,
+                       'standup_height_progress_cap': 6.,
+                       # 命令阶跃更快：vx 0->1.6 m/s 用 0.67 s（原 2 s），yaw 0->0.75 用 0.25 s（原 0.75 s）。
+                       # 加快后纯 pitch 平衡来不及，必须靠关节参与加减速。
+                       'command_slew_rate_m_s2': (3.2 if stage.name in _STANDUP160_FAST_NAMES else 1.6),
+                       'yaw_slew_rate_rad_s2': (3.0 if stage.name in _STANDUP160_FAST_NAMES else 2.0),
+                       'terrain': 'complex',
+                       'mask_actor_terrain_preview': True,
+                       **(dict(actor_history_frames=8, wheel_conditional_integration=True)
+                          if stage.name != MOTION_REFINE_STAGES['standup160'] else {}),
+                       **_STANDUP160_TERRAIN_OVERRIDES.get(stage.name, {}),
+                   })
+               if stage.name in STANDUP160_STAGES else stage
+               for stage in STAGES)
 STAGE_BY_NAME = {stage.name: stage for stage in STAGES}
 DEFAULT_STAGE = "stand"
 
@@ -628,12 +1103,12 @@ class WheelEscParams:
 class RobotParams:
     """机体与几何参数。"""
 
-    wheel_radius: float = 0.055
+    wheel_radius: float = MODEL_WHEEL_RADIUS
     leg_length_min: float = 0.150           # 实物硬限位下限 [待实测替换]
     leg_length_max: float = 0.340           # 实物硬限位上限 [待实测替换]
     hip_joint_limit: float = 1.2            # 髋关节机械行程 ±1.2 rad [待实测替换]
     tendon_limit: float = 0.388             # MJCF tendon 上限
-    reset_height: float = 0.268          # 贴近平衡高度，减小落地瞬态漂移
+    reset_height: float = 0.268 + (MODEL_WHEEL_RADIUS - 0.055)  # 保持轮面初始离地间隙
     closed_chain_reset: bool = True     # False reproduces legacy inconsistent reset for A/B
     reset_projection_attempts: int = 8
     nominal_stand_height: float = 0.2645  # 实测平衡稳态高度
@@ -1137,6 +1612,846 @@ class SimpleTrackingRewards:
 
 
 @dataclass
+class AllCommandRewards(SimpleTrackingRewards):
+    """Bounded per-second budgets; ongoing steps never incur a net living cost."""
+    schema: str = "all_commands_bounded_v2"
+    vx_scale_m_s: float = 0.50
+    yaw_rate_scale_rad_s: float = 0.75
+    height_scale_m: float = 0.040
+    roll_scale_rad: float = math.radians(10)
+    pitch_scale_rad: float = math.radians(15)
+    axle_weight: float = 0.10
+    alive_weight: float = 1.0
+    vx_weight: float = 3.0
+    yaw_weight: float = 1.0
+    height_weight: float = 3.0
+    attitude_weight: float = 1.0
+    wheel_support_weight: float = 1.0
+    vertical_motion_weight: float = 0.2
+    vertical_velocity_scale_m_s: float = 0.3
+
+
+@dataclass
+class RollTightRewards(AllCommandRewards):
+    """Route-B fix: charge roll at 3 deg and keep velocity gradients off the flat Huber tail.
+
+    The bounded profile let a 10 deg lean cost 0.5/s while a 0.2 m/s velocity
+    error cost 0.47/s, so the reverse lean was a free stable solution and the
+    policy stopped at 60 % of the commanded wheel speed. This profile keeps the
+    same per-second budget structure but makes any lean beyond 3 deg expensive.
+    """
+    # v1 accidentally dispatched to legacy Huber; reject its reward RMS on resume.
+    schema: str = "all_commands_roll_tight_v2"
+    vx_scale_m_s: float = 0.30
+    roll_scale_rad: float = math.radians(3)
+    attitude_weight: float = 3.0
+
+
+@dataclass
+class UprightCommandRewards(RollTightRewards):
+    """Task tracking first, with a small independent posture preference and hold anchor."""
+    schema: str = "all_commands_balanced_v3"
+    pitch_scale_rad: float = math.radians(6)
+    roll_scale_rad: float = math.radians(4)
+    heading_scale_rad: float = math.radians(3)
+    roll_weight: float = 0.5
+    pitch_weight: float = 0.5
+    heading_weight: float = 0.5
+    vx_weight: float = 4.0
+    yaw_weight: float = 3.0
+    height_weight: float = 4.0
+    wheel_support_weight: float = 2.0
+    failure_cost: float = 10.0
+    hold_position_weight: float = 1.0
+    lateral_motion_weight: float = 0.1
+    lateral_velocity_scale_m_s: float = 0.2
+    oscillation_weight: float = 0.1
+    tilt_rate_scale_rad_s: float = 1.0
+
+
+@dataclass
+class TrackingSupportRewards(UprightCommandRewards):
+    """Preserve support budgets; constant vx error slope over +/-4 m/s."""
+    schema: str = "all_commands_tracking_support_v4"
+    vx_weight: float = 16.0
+    vx_scale_m_s: float = 4.0
+
+
+@dataclass
+class MotionTrackingRewards(UprightCommandRewards):
+    """Broad absolute-error signal without the large offset of a linear budget."""
+    schema: str = "all_commands_motion_v1"
+    vx_weight: float = 8.0
+    vx_scale_m_s: float = 0.75
+
+
+@dataclass
+class PhaseBalanceRewards(MotionTrackingRewards):
+    """Low-speed foundation, almost no regularization; height remains a task."""
+    schema: str = "all_commands_phase_balance_v1"
+    vx_scale_m_s: float = .30
+    height_weight: float = 6.0
+    height_scale_m: float = .030
+    pitch_weight: float = .25
+    roll_weight: float = .25
+    heading_weight: float = .25
+    wheel_smoothness_weight: float = .001
+    joint_smoothness_weight: float = .001
+
+
+@dataclass
+class PhaseMoveRewards(PhaseBalanceRewards):
+    schema: str = "all_commands_phase_move_v1"
+    vx_weight: float = 12.0
+    vx_scale_m_s: float = .65
+    wheel_smoothness_weight: float = .003
+    joint_smoothness_weight: float = .003
+
+
+@dataclass
+class PhaseDriveRewards(PhaseMoveRewards):
+    """Prioritize command-conditioned motion over the height/standing optimum."""
+    schema: str = "all_commands_phase_drive_v1"
+    vx_weight: float = 20.0
+    vx_scale_m_s: float = .80
+    height_weight: float = 4.0
+    height_scale_m: float = .050
+
+
+@dataclass
+class PhaseTrackRewards(PhaseBalanceRewards):
+    """Continue learned balance into medium speeds with roll/yaw correction."""
+    schema: str = "all_commands_phase_track_v1"
+    vx_weight: float = 20.0
+    vx_scale_m_s: float = .80
+    yaw_weight: float = 6.0
+    yaw_rate_scale_rad_s: float = .50
+    roll_weight: float = 1.50
+    heading_weight: float = 1.0
+    wheel_support_weight: float = 3.0
+    wheel_smoothness_weight: float = .003
+    joint_smoothness_weight: float = .003
+
+
+@dataclass
+class PhaseRecoverRewards(PhaseBalanceRewards):
+    """Fixed-height low-speed recovery; soft geometry preferences, no pose gates."""
+    schema: str = "all_commands_phase_recover_v1"
+    alive_weight: float = 2.0
+    vx_weight: float = 8.0
+    yaw_weight: float = 6.0
+    yaw_rate_scale_rad_s: float = .30
+    height_weight: float = 12.0
+    height_scale_m: float = .15
+    height_deadband_m: float = .002
+    pitch_weight: float = 3.0
+    roll_weight: float = 2.0
+    heading_weight: float = 1.0
+    # A broad pitch reward keeps a corrective slope at large lean angles.
+    pitch_scale_rad: float = math.radians(45.)
+    roll_scale_rad: float = math.radians(4.)
+    wheel_support_weight: float = 3.0
+    support_center_weight: float = 1.0
+    support_center_scale_m: float = .08
+    axle_weight: float = 1.0
+    axle_deadband_m: float = .01
+    axle_scale_m: float = .06
+    wheel_smoothness_weight: float = .003
+    joint_smoothness_weight: float = .003
+
+
+@dataclass
+class PhaseStandupRewards(PhaseRecoverRewards):
+    """Retain a height gradient from the chassis-supported 0.109 m start."""
+    schema: str = "all_commands_phase_standup_v1"
+    height_scale_m: float = .20
+
+
+@dataclass
+class PhaseSwitchRewards(PhaseRecoverRewards):
+    """Retain recovered posture while learning starts, stops and reversals."""
+    schema: str = "all_commands_phase_switch_v1"
+    axle_weight: float = 2.0
+    axle_deadband_m: float = .005
+    axle_scale_m: float = .025
+    leg_drop_weight: float = 1.5
+    leg_drop_deadband_m: float = .003
+    leg_drop_scale_m: float = .015
+
+
+@dataclass
+class PhaseCoordinateRewards(PhaseSwitchRewards):
+    """Acceleration-aware chassis preference, preserving learned switch tasks."""
+    schema: str = "all_commands_phase_coordinate_v1"
+    vx_weight: float = 12.0
+    vx_scale_m_s: float = .20
+    pitch_weight: float = 6.0
+    pitch_scale_rad: float = math.radians(6.)
+    pitch_deadband_rad: float = math.radians(1.)
+    coordination_velocity_deadband_m_s: float = .03
+    coordination_response_s: float = .40
+    coordination_accel_limit_m_s2: float = 1.2
+    coordination_filter_tau_s: float = .08
+    coordination_pitch_limit_rad: float = math.radians(7.)
+
+
+@dataclass
+class PhaseCoordinateRefineRewards(PhaseCoordinateRewards):
+    """Preparation allowance and dense transient attitude, without command ramps."""
+    schema: str = "all_commands_phase_coordinate_refine_v1"
+    pitch_weight: float = 8.0
+    height_weight: float = 16.0
+    height_scale_m: float = .10
+    roll_weight: float = 3.0
+    roll_scale_rad: float = math.radians(3.)
+    yaw_weight: float = 12.0
+    yaw_rate_scale_rad_s: float = .25
+    leg_drop_weight: float = 2.0
+    leg_drop_scale_m: float = .010
+    coordination_prepare_s: float = .15
+    coordination_velocity_ramp_s: float = .45
+    coordination_initial_vx_fraction: float = .20
+    coordination_transient_s: float = .80
+    coordination_pitch_coarse_scale_rad: float = math.radians(30.)
+    coordination_coarse_fraction: float = .60
+
+
+@dataclass
+class PhasePoseFreshRewards(PhaseCoordinateRefineRewards):
+    """Observable dynamic objective and dense straight-heading correction."""
+    schema: str = "all_commands_phase_pose_fresh_v1"
+    heading_weight: float = 6.0
+    heading_coarse_fraction: float = .6
+    yaw_rate_scale_rad_s: float = .12
+    yaw_coarse_scale_rad_s: float = 1.0
+    yaw_coarse_fraction: float = .5
+    coordination_pitch_coarse_scale_rad: float = math.radians(45.)
+    coordination_coarse_fraction: float = .6
+
+
+@dataclass
+class PhasePoseRepairRewards(PhasePoseFreshRewards):
+    """Correct posture/heading tradeoffs without zeroing motion rewards."""
+    schema: str = "all_commands_phase_pose_repair_v1"
+    pitch_weight: float = 16.0
+    coordination_pitch_coarse_scale_rad: float = math.radians(25.)
+    coordination_coarse_fraction: float = .7
+    heading_local_scale_rad: float = math.radians(30.)
+    straight_lateral_weight: float = 4.0
+    straight_lateral_scale_m_s: float = .10
+
+
+@dataclass
+class PhasePoseControlRewards(PhasePoseRepairRewards):
+    """Measured acceleration posture, signed tracking and anchor recovery."""
+    schema: str = "all_commands_phase_pose_control_v1"
+    vx_weight: float = 16.0
+    reverse_tracking_multiplier: float = 1.25
+    coordination_filter_tau_s: float = .15
+    legacy_reference_filter_tau_s: float = .08
+    pitch_rate_coordination_weight: float = 3.0
+    pitch_response_s: float = .30
+    pitch_rate_limit_rad_s: float = .60
+    pitch_rate_scale_rad_s: float = .40
+    hold_position_weight: float = 6.0
+    hold_position_coarse_scale_m: float = .20
+    hold_return_kp_s: float = .8
+    hold_return_speed_limit_m_s: float = .10
+
+
+@dataclass
+class PhaseSpeedTrackRewards(PhasePoseControlRewards):
+    """Single-factor speed-budget experiment; all other objectives preserved."""
+    vx_weight: float = 24.0
+
+
+@dataclass
+class PhaseSpeedRecoverRewards(PhaseSpeedTrackRewards):
+    """Keep height meaningful during speed transitions without altering pitch."""
+    height_scale_m: float = .025
+
+
+@dataclass
+class PhaseSpeedQualityRewards(PhaseSpeedRecoverRewards):
+    """Bounded target-slew and actual hip-to-wheel length preferences."""
+    joint_smoothness_weight: float = .3
+    joint_smoothness_scale: float = .02  # normalized joint action; 3.6 degrees
+    leg_length_weight: float = .5
+    leg_length_deadband_m: float = .003
+    leg_length_scale_m: float = .01
+
+
+@dataclass
+class PhaseSpeedQualityRepairRewards(PhaseSpeedQualityRewards):
+    """Retain task budgets; penalize measured motion and avoid a flat slew tail."""
+    joint_smoothness_weight: float = .15
+    joint_smoothness_huber_cap: float = 5.0  # at most .75/s, flat only beyond ~12deg/step
+    joint_velocity_weight: float = .25
+    joint_velocity_scale_rad_s: float = .07
+    leg_length_scale_m: float = .005
+
+
+@dataclass
+class PhaseMotionSupportRewards(PhaseSpeedQualityRepairRewards):
+    """Single-factor bounded pseudo-Huber cost for regressed true leg lengths."""
+    leg_length_huber_cap: float = 3.0  # max 1.5/s; retain a positive worst-case living budget
+
+
+@dataclass
+class PhaseStanceRepairRewards(PhaseMotionSupportRewards):
+    """One new physical preference; common fore/aft displacement remains free."""
+    stance_alignment_weight: float = .125  # bounded to 1/s; slope through the observed 47mm
+    stance_deadband_m: float = .003
+    stance_scale_m: float = .010
+    stance_huber_cap: float = 8.0  # cap only beyond ~52mm, not inside the failed stance
+
+
+@dataclass
+class PhaseYawRefineRewards(PhaseStanceRepairRewards):
+    """Narrow the fine yaw scale, retaining coarse recovery and total budget."""
+    yaw_rate_scale_rad_s: float = .04
+
+
+@dataclass
+class PhaseLegRefineRewards(PhaseStanceRepairRewards):
+    """Increase the correction slope at 5-8mm without raising the cost cap."""
+    leg_length_scale_m: float = .003
+
+
+@dataclass
+class PhaseJointRefineRewards(PhaseStanceRepairRewards):
+    """Keep a linear measured-rate cost through the failed 0.1-0.2rad/s region."""
+    joint_velocity_huber_cap: float = 3.0  # at most .75/s; no action filtering
+
+
+@dataclass
+class PhaseArcPlateauRewards(PhaseStanceRepairRewards):
+    """Cap steady arc speed rewards inside half the acceptance band."""
+    arc_speed_plateau_relative: float = .025
+    arc_speed_plateau_absolute_m_s: float = .01
+    arc_speed_plateau_settle_s: float = 1.0
+    # Steady arc yaw error was nearly free in the blended reward (4/s
+    # slope); this bounded squared term prices the observed 10% undershoot.
+    arc_yaw_plateau_weight: float = 3.0
+    arc_yaw_plateau_scale_rad_s: float = .03
+    # The exp-shaped vx reward is flat to a 1-2 m/s reversal error, so
+    # settling took seconds with no gradient against it. Price the
+    # transition linearly while the command reference is still young.
+    arc_transition_vx_weight: float = 2.0
+    arc_transition_window_s: float = 2.0
+    arc_transition_vx_cap_m_s: float = 2.5
+    # 7-8mm leg-length error cost .28/s against ~24/s of vx reward, so
+    # tracking could ignore it. A 500-update run held the 5mm bound at 2.0,
+    # but 800 updates of extra arc margin spent it back (48/84 leg passes);
+    # pricing it at 3.0 recovered 18 of those 36 segments while arc margin
+    # barely moved, so keep climbing while the trade stays one-for-one.
+    leg_length_weight: float = 4.0
+    # With the leg term priced and this one left at .125/.01, the policy
+    # paid 12mm of fore-aft stance error to buy leg alignment. Match the
+    # scale to the 10mm acceptance bound and raise the weight.
+    stance_alignment_weight: float = 1.0
+    stance_scale_m: float = .005
+
+
+@dataclass
+class PhaseArcSpeed160Rewards(PhaseArcPlateauRewards):
+    """The plateau arc objective rescaled to a 1.6 m/s / 0.75 rad/s envelope.
+
+    Every scale below is the 1.2 m/s stage value multiplied by the command
+    ratio, so an error of the same relative size sits at the same point on
+    the exp/log curves. Leaving them unchanged would put 1.6 m/s errors in
+    the flat tail and 0.75 rad/s outside the fine scale entirely.
+    """
+    vx_scale_m_s: float = .27
+    yaw_rate_scale_rad_s: float = .18
+    arc_yaw_plateau_scale_rad_s: float = .045
+    # A 3.2 m/s reversal needs 4.0 s at the 0.8 m/s^2 reference slew, so the
+    # transient charge has to cover the whole ramp instead of half of it.
+    arc_transition_vx_cap_m_s: float = 3.2
+    arc_transition_window_s: float = 4.0
+    # 4.0 was already saturated at 1.2 m/s, and the structural leg-length
+    # floor is larger at 1.6 m/s; 3.0 keeps the trade from eating speed.
+    leg_length_weight: float = 3.0
+    # track_height is weight*(1-clip(error/scale,0,1)), so the inherited .025
+    # paid nothing once the target left 0.27 by 3 cm: the actor sat 29 mm low
+    # with zero gradient. Cover the whole .24-.30 command band instead.
+    height_scale_m: float = .06
+
+
+@dataclass
+class PhaseArcPriority160Rewards(PhaseArcSpeed160Rewards):
+    """Price settled arc yaw outside its acceptance band independently of geometry."""
+    arc_yaw_guard_weight: float = 12.0
+    arc_yaw_guard_relative_band: float = .05
+    arc_yaw_guard_absolute_band_rad_s: float = .02
+
+
+@dataclass
+class PhaseArcHeight160Rewards(PhaseArcPriority160Rewards):
+    """Add a fine height outcome objective while retaining coarse recovery."""
+    height_precision_weight: float = 8.0
+    height_precision_scale_m: float = .005
+
+
+@dataclass
+class PhaseHeightProgress160Rewards(PhaseArcPriority160Rewards):
+    """Bounded height potential; sharpen the height outcome gradient."""
+    height_weight: float = 20.0  # 16: raise the payoff for closing the last cm
+    height_scale_m: float = .03  # .06: a 15-30mm miss must not sit in the flat tail
+    height_progress_weight: float = 10.0  # 4: 命令阶跃瞬间的一次性势能项需要足够大才能推动跟随
+    height_progress_scale_m: float = .030
+    height_progress_deadband_m: float = .002
+    height_progress_turn_deadband_m: float = .006
+    height_progress_cap: float = 2.0
+
+
+@dataclass
+class PhaseHeightProgressJointMotion160Rewards(PhaseHeightProgress160Rewards):
+    """Keep a linear gradient through the measured standing joint-rate range."""
+    joint_velocity_huber_cap: float = 3.0  # bounded at .75/s, linear through ~0.25rad/s
+
+
+@dataclass
+class PhaseHeightProgressJointMotionStrong160Rewards(PhaseHeightProgressJointMotion160Rewards):
+    """Double only the measured joint-rate penalty for the follow-up arm."""
+    joint_velocity_weight: float = .5
+
+
+@dataclass
+class PhaseHeightProgressJointTarget160Rewards(PhaseHeightProgressJointMotionStrong160Rewards):
+    """Apply target-change cost at the measured per-step motion scale."""
+    joint_smoothness_scale: float = .01  # 1.8deg per step; inherited scale was 3.6deg
+    # v9 站到 0.328（命令 0.27）：误差 58mm 已超过 height_scale_m=.03，
+    # track_height 线性截断后恒为 0，3cm 与 6cm 没有梯度差，策略没有理由下来。
+    height_scale_m: float = .06  # .03: 3cm 以上失明；.06 让 30-60mm 误差仍有斜率
+    height_progress_weight: float = 6.0  # 10: 起身 0.67s 就到 0.31，降势能项压冲量
+    # v12 27 个 episode 零摔倒、高度 0.274-0.280，但 rise_time 3.5-4.3s：
+    # 卡在高度要落进 0.27±0.01（1s 时 0.280 恰在边界外，2s 才 0.275），
+    # 且起身瞬态 pitch 峰值 21° 到 0.94s 才收回 ±2°。四项一起加，
+    # 粗惩罚阈值同时从 25° 收到 18°，让大俯仰在起身过程中更早被罚。
+    height_weight: float = 28.0  # 24: 高度收敛到 ±10mm 内要更快
+    pitch_weight: float = 24.0  # 20: 压起身瞬态峰值与恢复时间
+    roll_weight: float = 4.5  # 3.0: 随机化组 roll_rms 到 0.54deg，收紧侧倾
+    yaw_weight: float = 16.0  # 12: 名义组已 0.01-0.02，继续压随机化组末段漂移
+    coordination_pitch_coarse_scale_rad: float = math.radians(18.)  # 25: 更早进入粗惩罚
+
+
+@dataclass
+class StandupHeightRefinementRewards(PhaseHeightProgressJointTarget160Rewards):
+    """Price sustained height error independently of rise progress."""
+    height_error_weight: float = 2.5
+    height_error_band_m: float = .005
+    height_error_scale_m: float = .020
+    height_error_huber_cap: float = 12.0
+
+
+@dataclass
+class StandupHeightYawRefinementRewards(StandupHeightRefinementRewards):
+    """Keep a yaw correction slope through large errors in either direction."""
+    yaw_error_weight: float = 1.25
+    yaw_error_scale_rad_s: float = .12
+    yaw_error_huber_cap: float = 16.0
+
+
+@dataclass
+class StandupHeightYawStabilityRewards(StandupHeightYawRefinementRewards):
+    """Keep speed and stance accountable while refining height and yaw."""
+    height_overshoot_weight: float = 1.5
+    arc_vx_error_weight: float = 1.5
+    arc_vx_error_band_relative: float = .05
+    arc_vx_error_scale_m_s: float = .16
+    arc_vx_error_huber_cap: float = 10.0
+    pose_error_weight: float = 2.0
+    pose_error_huber_cap: float = 6.0
+    roll_limit_rad: float = math.radians(3.)
+    roll_excess_scale_rad: float = math.radians(5.)
+    pitch_limit_rad: float = math.radians(12.)
+    pitch_excess_scale_rad: float = math.radians(10.)
+    heading_limit_rad: float = math.radians(3.)
+    heading_excess_scale_rad: float = math.radians(10.)
+    wheel_support_weight: float = 7.0
+
+
+@dataclass
+class StandupLegRiseRewards(StandupHeightYawStabilityRewards):
+    """Refine height tracking and reduce tilt-assisted lift during ground recovery."""
+    height_error_band_m: float = .003
+    height_error_scale_m: float = .016
+    heading_excess_scale_rad: float = math.radians(8.)
+    rise_pitch_weight: float = 2.0
+    rise_pitch_band_rad: float = math.radians(8.)
+    rise_pitch_scale_rad: float = math.radians(8.)
+    rise_pitch_huber_cap: float = 4.0
+    rise_tilt_lift_weight: float = 2.0
+    rise_tilt_lift_band_m: float = .005
+    rise_tilt_lift_scale_m: float = .025
+    rise_tilt_lift_huber_cap: float = 2.0
+
+
+@dataclass
+class StandupHeightPrecisionRiseRewards(StandupLegRiseRewards):
+    """Reward fine height tracking and a controlled rise without changing commands or actions."""
+    height_precision_weight: float = 8.0
+    height_precision_scale_m: float = .004
+    rise_pitch_huber_cap: float = 8.0
+    rise_tilt_lift_scale_m: float = .017
+    rise_tilt_lift_huber_cap: float = 3.25
+    rise_tilt_lift_soft_cap: bool = True
+    rise_rate_weight: float = 1.25
+    rise_rate_huber_cap: float = 4.0
+    rise_planar_speed_band_m_s: float = .15
+    rise_planar_speed_scale_m_s: float = .25
+    rise_vertical_speed_band_m_s: float = .45
+    rise_vertical_speed_scale_m_s: float = .30
+    rise_pitch_rate_band_rad_s: float = math.radians(90.)
+    rise_pitch_rate_scale_rad_s: float = math.radians(120.)
+
+
+@dataclass
+class StandupSteadyStraightRewards(StandupHeightPrecisionRiseRewards):
+    """Penalize settled straight-line speed errors outside the evaluation band."""
+    steady_straight_vx_weight: float = 6.0
+    steady_straight_vx_band_relative: float = .05
+    steady_straight_vx_scale_m_s: float = .04
+    steady_straight_vx_huber_cap: float = 4.0
+    steady_straight_vx_wait_s: float = 1.0
+
+
+@dataclass
+class StandupFastResponseRewards(StandupSteadyStraightRewards):
+    """Unlock faster longitudinal acceleration while enforcing roll/yaw/stagger posture stability."""
+    coordination_response_s: float = .25
+    coordination_accel_limit_m_s2: float = 2.4
+    coordination_pitch_limit_rad: float = math.radians(14.)
+    coordination_prepare_s: float = .05
+    coordination_velocity_ramp_s: float = .20
+    pitch_limit_rad: float = math.radians(15.)
+    # Tighten roll, yaw/heading, and left-right symmetry so rapid acceleration stays straight and level.
+    enforce_transient_yaw_heading: bool = True
+    roll_weight: float = 9.0
+    heading_weight: float = 12.0
+    pose_error_weight: float = 4.0
+    yaw_error_weight: float = 3.0
+    axle_weight: float = 5.0
+    leg_length_weight: float = 5.0
+    stance_alignment_weight: float = 2.5
+
+
+@dataclass
+class StandupTerrainAdaptiveRewards(StandupFastResponseRewards):
+    """Enable terrain-compensated independent leg suspension while preserving fast response and posture."""
+    terrain_adaptive_suspension: bool = True
+    pitch_limit_rad: float = math.radians(20.)
+    wheel_support_weight: float = 9.0
+
+
+@dataclass
+class StandupTerrainAdaptiveTightRewards(StandupTerrainAdaptiveRewards):
+    """Tighten pitch and height tracking during complex-terrain locomotion without losing suspension."""
+    pitch_weight: float = 36.0
+    pitch_limit_rad: float = math.radians(6.)
+    pitch_excess_scale_rad: float = math.radians(5.)
+    coordination_pitch_limit_rad: float = math.radians(10.)
+    height_weight: float = 36.0
+    height_precision_weight: float = 12.0
+    height_error_weight: float = 4.5
+    height_overshoot_weight: float = 2.5
+
+
+@dataclass
+class StandupTerrainAdaptiveStrictPitchRewards(StandupTerrainAdaptiveTightRewards):
+    """Strict pitch & fore-aft support centering on complex terrain while preserving active suspension."""
+    pitch_weight: float = 48.0
+    pitch_deadband_rad: float = math.radians(.5)
+    pitch_scale_rad: float = math.radians(3.)
+    pitch_limit_rad: float = math.radians(2.5)
+    pitch_excess_scale_rad: float = math.radians(2.5)
+    coordination_pitch_limit_rad: float = math.radians(6.)
+    pose_error_weight: float = 8.0
+    support_center_weight: float = 3.0
+
+
+@dataclass
+class StandupStairsBlindRewards(StandupTerrainAdaptiveTightRewards):
+    """Blind proprioceptive multi-step stair climbing guided by critic terrain scan."""
+    pitch_weight: float = 20.0
+    pitch_limit_rad: float = math.radians(18.)
+    pitch_excess_scale_rad: float = math.radians(8.)
+    coordination_pitch_limit_rad: float = math.radians(18.)
+    height_weight: float = 24.0
+    height_precision_weight: float = 4.0
+    joint_smoothness_weight: float = .04
+    joint_velocity_weight: float = .10
+    stance_alignment_weight: float = .50
+    stair_climb_potential_weight: float = 40.0
+    stair_step_bonus: float = 30.0
+    stair_stall_grace_s: float = .25
+    stair_stall_cost_weight: float = 25.0
+    stair_body_contact_cost_weight: float = 12.0
+
+
+@dataclass
+class StandupStairs20cmCleanRewards(StandupTerrainAdaptiveTightRewards):
+    """High-clearance blind multi-step 20 cm stair climbing with clean upright & symmetric posture."""
+    pitch_weight: float = 32.0
+    pitch_limit_rad: float = math.radians(10.)
+    pitch_excess_scale_rad: float = math.radians(6.)
+    coordination_pitch_limit_rad: float = math.radians(10.)
+    roll_weight: float = 16.0
+    heading_weight: float = 14.0
+    pose_error_weight: float = 6.0
+    axle_weight: float = 6.0
+    leg_length_weight: float = 8.0
+    stance_alignment_weight: float = 3.0
+    height_weight: float = 28.0
+    height_precision_weight: float = 6.0
+    joint_smoothness_weight: float = .06
+    joint_velocity_weight: float = .12
+    stair_climb_potential_weight: float = 50.0
+    stair_step_bonus: float = 45.0
+    stair_stall_grace_s: float = .25
+    stair_stall_cost_weight: float = 30.0
+    stair_body_contact_cost_weight: float = 25.0
+
+
+@dataclass
+class StandupStairs20cmSmoothRewards(StandupStairs20cmCleanRewards):
+    """Polish 20 cm stair climbing: curb forward pitch lean and suppress high-frequency joint jitter."""
+    pitch_weight: float = 44.0
+    pitch_limit_rad: float = math.radians(5.)
+    pitch_excess_scale_rad: float = math.radians(4.)
+    coordination_pitch_limit_rad: float = math.radians(6.)
+    pitch_rate_coordination_weight: float = 6.0
+    pose_error_weight: float = 8.0
+    joint_smoothness_scale: float = .02
+    joint_smoothness_huber_cap: float = 25.0
+    joint_smoothness_weight: float = 2.0
+    joint_velocity_scale_rad_s: float = 1.5
+    joint_velocity_huber_cap: float = 15.0
+    joint_velocity_weight: float = 3.0
+    wheel_smoothness_weight: float = .008
+
+
+@dataclass
+class StandupStairs20cmUltraSmoothRewards(StandupStairs20cmSmoothRewards):
+    """Strongly damp peak retraction/extension joint spikes during 20 cm stair climbing."""
+    joint_smoothness_scale: float = .015
+    joint_smoothness_huber_cap: float = 40.0
+    joint_smoothness_weight: float = 6.0
+    joint_velocity_scale_rad_s: float = 1.2
+    joint_velocity_huber_cap: float = 30.0
+    joint_velocity_weight: float = 8.0
+    wheel_smoothness_weight: float = .015
+
+
+@dataclass
+class StandupStairs20cmSoftRewards(StandupStairs20cmUltraSmoothRewards):
+    """Soften retraction/extension impact and damp standing-recovery pitch oscillation & height overshoot."""
+    height_weight: float = 34.0
+    height_error_weight: float = 6.5
+    height_overshoot_weight: float = 10.0
+    pitch_rate_coordination_weight: float = 14.0
+    pitch_rate_scale_rad_s: float = .25
+    joint_smoothness_weight: float = 8.0
+    joint_velocity_weight: float = 10.0
+
+
+@dataclass
+class StandupStairs20cmSoftBalancedRewards(StandupStairs20cmSoftRewards):
+    """Balanced soft 4.5 Hz climbing: damp vertical push/retraction spikes without discouraging climbing."""
+    height_error_weight: float = 3.5
+    height_overshoot_weight: float = 6.0
+    vertical_motion_weight: float = 8.0
+    vertical_velocity_scale_m_s: float = .40
+    joint_smoothness_weight: float = 6.0
+    joint_velocity_weight: float = 7.0
+    stair_climb_potential_weight: float = 65.0
+    stair_step_bonus: float = 65.0
+
+
+@dataclass
+class StandupStairs20cmSlewRewards(StandupStairs20cmSoftBalancedRewards):
+    """6 Hz LPF + 15 rad/s slew-rate cap: damp post-step push-off & pitch wobble while keeping fast ground standup."""
+    pitch_weight: float = 48.0
+    pitch_rate_coordination_weight: float = 18.0
+    pitch_rate_scale_rad_s: float = .22
+    vertical_motion_weight: float = 10.0
+    vertical_velocity_scale_m_s: float = .35
+    height_overshoot_weight: float = 8.0
+
+
+@dataclass
+class StandupStairs20cmAllInOneRewards(StandupStairs20cmSlewRewards):
+    """Anti-bounce ground standup + accurate 0.24-0.36m height tracking + rock-solid high-height stand + 20cm stairs."""
+    height_weight: float = 38.0
+    height_precision_weight: float = 14.0
+    height_overshoot_weight: float = 10.0
+    vertical_motion_weight: float = 12.0
+    vertical_velocity_scale_m_s: float = .30
+    pitch_rate_coordination_weight: float = 20.0
+    pitch_rate_scale_rad_s: float = .20
+
+
+@dataclass
+class StandupStairs20cmAllInOneSharpRewards(StandupStairs20cmAllInOneRewards):
+    """Fix stair yaw drift, sharpen vx acceleration without stop-shudder, keep height accuracy, smooth wheeled complex traversal, and master up/down stairs."""
+    vx_weight: float = 54.0
+    vx_scale_m_s: float = 0.42
+    reverse_tracking_multiplier: float = 1.35
+    transient_vx_weight: float = 7.0
+    steady_straight_vx_weight: float = 18.0
+    steady_straight_vx_scale_m_s: float = 0.16
+    steady_straight_vx_huber_cap: float = 12.0
+    joint_smoothness_weight: float = 10.0
+    joint_velocity_weight: float = 8.0
+    leg_length_weight: float = 16.0
+    leg_length_huber_cap: float = 5.0
+    wheel_smoothness_weight: float = 1.5
+    wheel_accel_weight: float = 3.0
+    wheel_accel_scale_rad_s2: float = 180.0
+    height_weight: float = 42.0
+    height_precision_weight: float = 16.0
+    height_error_weight: float = 8.0
+    height_overshoot_weight: float = 6.0
+    roll_weight: float = 54.0
+    roll_limit_rad: float = math.radians(1.8)
+    roll_excess_scale_rad: float = math.radians(3.0)
+    pose_error_weight: float = 18.0
+    oscillation_weight: float = 5.0
+    lateral_motion_weight: float = 3.0
+    heading_weight: float = 44.0
+    heading_limit_rad: float = math.radians(1.2)
+    heading_excess_scale_rad: float = math.radians(2.5)
+    yaw_weight: float = 42.0
+    yaw_coarse_scale_rad_s: float = 10.0
+    yaw_error_weight: float = 28.0
+    yaw_error_scale_rad_s: float = 0.20
+    spin_wheel_symmetry_weight: float = 14.0
+    spin_wheel_symmetry_scale_rad_s: float = 2.5
+    spin_wheel_symmetry_huber_cap: float = 6.0
+    spin_pose_weight: float = 16.0
+    spin_pitch_band_rad: float = math.radians(1.5)
+    spin_roll_band_rad: float = math.radians(1.5)
+    spin_pose_scale_rad: float = math.radians(2.5)
+    spin_pose_huber_cap: float = 8.0
+    spin_tilt_rate_weight: float = 10.0
+    spin_tilt_rate_scale_rad_s: float = 0.35
+    spin_height_weight: float = 16.0
+    spin_height_band_m: float = 0.004
+    spin_height_scale_m: float = 0.012
+    spin_height_huber_cap: float = 8.0
+    pitch_weight: float = 52.0
+    pitch_limit_rad: float = math.radians(3.5)
+    pitch_rate_coordination_weight: float = 24.0
+    pitch_rate_scale_rad_s: float = .18
+    stair_climb_potential_weight: float = 85.0
+    stair_step_bonus: float = 90.0
+    stair_stall_cost_weight: float = 35.0
+    stair_wrong_direction_weight: float = 120.0
+
+
+@dataclass
+class StandupForwardSpeedRewards(StandupHeightPrecisionRiseRewards):
+    """Test centered velocity correction at +0.8 m/s and 0.27 m."""
+    forward_fixed_vx_weight: float = 2.0
+    forward_fixed_vx_scale_m_s: float = .04
+    forward_fixed_vx_cap: float = 4.0
+
+
+@dataclass
+class StandupReverseHeightRewards(StandupHeightPrecisionRiseRewards):
+    """Test height overshoot correction at -0.8 m/s and 0.24 m."""
+    reverse_fixed_height_weight: float = 2.0
+    reverse_fixed_height_band_m: float = .005
+    reverse_fixed_height_scale_m: float = .005
+    reverse_fixed_height_cap: float = 3.5
+
+
+VX_TRANSIENT_SETTLE_S = 1.0
+VX_TRANSIENT_HEIGHT_BAND_M = .010
+VX_TRANSIENT_PITCH_BAND_RAD = math.radians(8.)
+
+
+def vx_transient_band(initial_vx, target_vx):
+    return max(.05, .10 * max(abs(initial_vx), abs(target_vx)))
+
+
+@dataclass
+class StandupMotionTransientRewards(StandupHeightPrecisionRiseRewards):
+    """Price speed lag and loss of posture or support in the same transition."""
+    transient_vx_weight: float = 3.0
+    transient_vx_scale_m_s: float = .16
+    transient_height_weight: float = 1.5
+    transient_height_scale_m: float = .020
+    transient_pitch_weight: float = 2.0
+    transient_pitch_scale_rad: float = math.radians(8.)
+    transient_support_weight: float = 2.0
+    transient_huber_cap: float = 4.0
+    transient_settle_s: float = VX_TRANSIENT_SETTLE_S
+    transient_height_band_m: float = VX_TRANSIENT_HEIGHT_BAND_M
+    transient_pitch_band_rad: float = VX_TRANSIENT_PITCH_BAND_RAD
+
+
+@dataclass
+class StandupMotionTransientSpeedTailRewards(StandupMotionTransientRewards):
+    """Keep pricing large speed errors after the original Huber cap."""
+    transient_vx_tail_headroom: float = 4.0
+
+
+@dataclass
+class PhaseStairTraversalRewards(PhaseHeightProgressJointTarget160Rewards):
+    """Prioritize traversal and clear persistent obstacle stalls."""
+    joint_smoothness_weight: float = .04
+    joint_velocity_weight: float = .10
+    leg_length_weight: float = .50
+    stance_alignment_weight: float = .15
+    # Continuous wheel-center height/forward-progress potential. It gives a
+    # gradient before binary top-support contact is achieved.
+    stair_climb_potential_weight: float = 2.0
+    # Ignore the brief contact needed to initiate a climb; price only sustained
+    # contact with insufficient forward speed.
+    stair_stall_grace_s: float = .35
+    stair_stall_cost_weight: float = 1.5
+
+
+@dataclass
+class PhaseStairClearanceRewards(PhaseStairTraversalRewards):
+    """Price sustained chassis support on the 3 cm step, leaving wheel contact free."""
+    stair_body_contact_cost_weight: float = 12.0  # reward units/s of actual chassis-step contact
+
+
+@dataclass
+class PhaseArcLeg160Rewards(PhaseArcPriority160Rewards):
+    """Independent leg-difference pressure; preserve scale and recovery slope."""
+    leg_length_weight: float = 4.5
+
+
+@dataclass
+class PhaseRefineRewards(PhaseDriveRewards):
+    schema: str = "all_commands_phase_refine_v1"
+    pitch_weight: float = 1.0
+    roll_weight: float = .5
+    heading_weight: float = .5
+    wheel_smoothness_weight: float = .02
+    joint_smoothness_weight: float = .02
+
+
+@dataclass
+class CoordinatedCommandRewards(AllCommandRewards):
+    """Constant error slopes within the command envelope, independent of posture."""
+    schema: str = "all_commands_coordinated_v2"
+    vx_scale_m_s: float = 4.0
+    yaw_rate_scale_rad_s: float = 3.0
+    height_scale_m: float = 0.080
+    height_deadband_m: float = 0.005
+    vx_weight: float = 12.0
+    yaw_weight: float = 9.0
+    height_weight: float = 4.0
+    attitude_weight: float = 0.5
+    axle_weight: float = 0.05
+
+
+@dataclass
 class TightTrackingRewards(SimpleTrackingRewards):
     """Six times local curvature, unchanged large-error velocity slope."""
     schema: str = "simple_tracking_tight_v1"
@@ -1184,6 +2499,85 @@ class EnvParams:
     precision_startup: StartupPrecisionRewards = field(default_factory=StartupPrecisionRewards)
     precision_startup_fine: FineStartupPrecisionRewards = field(default_factory=FineStartupPrecisionRewards)
     simple_tracking: SimpleTrackingRewards = field(default_factory=SimpleTrackingRewards)
+    all_commands: AllCommandRewards = field(default_factory=AllCommandRewards)
+    all_commands_roll_tight: RollTightRewards = field(default_factory=RollTightRewards)
+    all_commands_upright: UprightCommandRewards = field(default_factory=UprightCommandRewards)
+    all_commands_tracking_support: TrackingSupportRewards = field(default_factory=TrackingSupportRewards)
+    all_commands_motion: MotionTrackingRewards = field(default_factory=MotionTrackingRewards)
+    phase_balance: PhaseBalanceRewards = field(default_factory=PhaseBalanceRewards)
+    phase_move: PhaseMoveRewards = field(default_factory=PhaseMoveRewards)
+    phase_drive: PhaseDriveRewards = field(default_factory=PhaseDriveRewards)
+    phase_track: PhaseTrackRewards = field(default_factory=PhaseTrackRewards)
+    phase_recover: PhaseRecoverRewards = field(default_factory=PhaseRecoverRewards)
+    phase_standup: PhaseStandupRewards = field(default_factory=PhaseStandupRewards)
+    phase_switch: PhaseSwitchRewards = field(default_factory=PhaseSwitchRewards)
+    phase_coordinate: PhaseCoordinateRewards = field(default_factory=PhaseCoordinateRewards)
+    phase_coordinate_refine: PhaseCoordinateRefineRewards = field(default_factory=PhaseCoordinateRefineRewards)
+    phase_pose_fresh: PhasePoseFreshRewards = field(default_factory=PhasePoseFreshRewards)
+    phase_pose_repair: PhasePoseRepairRewards = field(default_factory=PhasePoseRepairRewards)
+    phase_pose_control: PhasePoseControlRewards = field(default_factory=PhasePoseControlRewards)
+    phase_speed_track: PhaseSpeedTrackRewards = field(default_factory=PhaseSpeedTrackRewards)
+    phase_motion_refine_plateau: PhaseArcPlateauRewards = field(default_factory=PhaseArcPlateauRewards)
+    phase_motion_refine_speed160: PhaseArcSpeed160Rewards = field(default_factory=PhaseArcSpeed160Rewards)
+    phase_motion_refine_priority160: PhaseArcPriority160Rewards = field(default_factory=PhaseArcPriority160Rewards)
+    phase_motion_refine_height160: PhaseArcHeight160Rewards = field(default_factory=PhaseArcHeight160Rewards)
+    phase_motion_refine_heightlite160: PhaseArcHeight160Rewards = field(
+        default_factory=lambda: replace(PhaseArcHeight160Rewards(), height_precision_weight=2.0))
+    phase_motion_refine_heightzero160: PhaseArcHeight160Rewards = field(
+        default_factory=lambda: replace(PhaseArcHeight160Rewards(), height_precision_weight=0.0))
+    phase_motion_refine_heightprogress160: PhaseHeightProgress160Rewards = field(default_factory=PhaseHeightProgress160Rewards)
+    phase_motion_refine_jointmotion160: PhaseHeightProgressJointMotion160Rewards = field(default_factory=PhaseHeightProgressJointMotion160Rewards)
+    phase_motion_refine_jointmotionstrong160: PhaseHeightProgressJointMotionStrong160Rewards = field(default_factory=PhaseHeightProgressJointMotionStrong160Rewards)
+    phase_motion_refine_jointtarget160: PhaseHeightProgressJointTarget160Rewards = field(default_factory=PhaseHeightProgressJointTarget160Rewards)
+    phase_motion_refine_standup160: PhaseHeightProgressJointTarget160Rewards = field(default_factory=PhaseHeightProgressJointTarget160Rewards)
+    phase_motion_refine_standup160_memory8: PhaseHeightProgressJointTarget160Rewards = field(default_factory=PhaseHeightProgressJointTarget160Rewards)
+    phase_motion_refine_standup160_memory8_fast: PhaseHeightProgressJointTarget160Rewards = field(default_factory=PhaseHeightProgressJointTarget160Rewards)
+    phase_motion_refine_standup160_memory8_terrain_l1: PhaseHeightProgressJointTarget160Rewards = field(default_factory=PhaseHeightProgressJointTarget160Rewards)
+    phase_motion_refine_standup160_memory8_terrain_l2: PhaseHeightProgressJointTarget160Rewards = field(default_factory=PhaseHeightProgressJointTarget160Rewards)
+    phase_motion_refine_standup160_memory8_terrain_l3: PhaseHeightProgressJointTarget160Rewards = field(default_factory=PhaseHeightProgressJointTarget160Rewards)
+    phase_motion_refine_standup160_memory8_stairs_l1: StandupStairsBlindRewards = field(default_factory=StandupStairsBlindRewards)
+    phase_motion_refine_standup160_memory8_stairs_l2: StandupStairsBlindRewards = field(default_factory=StandupStairsBlindRewards)
+    phase_motion_refine_standup160_memory8_stairs_l3: StandupStairsBlindRewards = field(default_factory=StandupStairsBlindRewards)
+    phase_motion_refine_standup160_memory8_stairs_l4: StandupStairsBlindRewards = field(default_factory=StandupStairsBlindRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l1: StandupStairs20cmCleanRewards = field(default_factory=StandupStairs20cmCleanRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l2: StandupStairs20cmCleanRewards = field(default_factory=StandupStairs20cmCleanRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l3: StandupStairs20cmCleanRewards = field(default_factory=StandupStairs20cmCleanRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l4: StandupStairs20cmCleanRewards = field(default_factory=StandupStairs20cmCleanRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l4_soft: StandupStairs20cmSoftRewards = field(default_factory=StandupStairs20cmSoftRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l4_soft45: StandupStairs20cmSoftBalancedRewards = field(default_factory=StandupStairs20cmSoftBalancedRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l4_slew: StandupStairs20cmSlewRewards = field(default_factory=StandupStairs20cmSlewRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l4_allinone: StandupStairs20cmSlewRewards = field(default_factory=StandupStairs20cmSlewRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l6_allinone: StandupStairs20cmAllInOneSharpRewards = field(default_factory=StandupStairs20cmAllInOneSharpRewards)
+    phase_motion_refine_standup160_memory8_allterrain_l6_allinone: StandupStairs20cmAllInOneSharpRewards = field(default_factory=StandupStairs20cmAllInOneSharpRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l6_allinone_h14: StandupStairs20cmAllInOneSharpRewards = field(default_factory=StandupStairs20cmAllInOneSharpRewards)
+    phase_motion_refine_standup160_memory8_stairs20_l8_allinone: StandupStairs20cmAllInOneSharpRewards = field(default_factory=StandupStairs20cmAllInOneSharpRewards)
+    phase_motion_refine_stairs_memory4: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_3cm: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_3cm_speedband: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_3cm_terrain: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_3cm_terrain_load: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_3cm_clearance: PhaseStairClearanceRewards = field(default_factory=PhaseStairClearanceRewards)
+    phase_motion_refine_stairs_memory4_3cm_progress: PhaseStairClearanceRewards = field(default_factory=PhaseStairClearanceRewards)
+    phase_motion_refine_stairs_memory4_3cm_antiwindup: PhaseStairClearanceRewards = field(default_factory=PhaseStairClearanceRewards)
+    phase_motion_refine_stairs_memory4_5cm_terrain: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_10cm_terrain: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_15cm_terrain: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_20cm_terrain: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_5cm: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_10cm: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_15cm: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_stairs_memory4_20cm: PhaseStairTraversalRewards = field(default_factory=PhaseStairTraversalRewards)
+    phase_motion_refine_leg160: PhaseArcLeg160Rewards = field(default_factory=PhaseArcLeg160Rewards)
+    phase_motion_refine_yaw: PhaseYawRefineRewards = field(default_factory=PhaseYawRefineRewards)
+    phase_motion_refine_leg: PhaseLegRefineRewards = field(default_factory=PhaseLegRefineRewards)
+    phase_motion_refine_joint: PhaseJointRefineRewards = field(default_factory=PhaseJointRefineRewards)
+    phase_stance_repair: PhaseStanceRepairRewards = field(default_factory=PhaseStanceRepairRewards)
+    phase_motion_support: PhaseMotionSupportRewards = field(default_factory=PhaseMotionSupportRewards)
+    phase_speed_quality_repair: PhaseSpeedQualityRepairRewards = field(default_factory=PhaseSpeedQualityRepairRewards)
+    phase_speed_quality: PhaseSpeedQualityRewards = field(default_factory=PhaseSpeedQualityRewards)
+    phase_speed_recover: PhaseSpeedRecoverRewards = field(default_factory=PhaseSpeedRecoverRewards)
+    phase_refine: PhaseRefineRewards = field(default_factory=PhaseRefineRewards)
+    all_commands_coordinated: CoordinatedCommandRewards = field(default_factory=CoordinatedCommandRewards)
     simple_tight: TightTrackingRewards = field(default_factory=TightTrackingRewards)
     simple_tight_survival: TightSurvivalRewards = field(default_factory=TightSurvivalRewards)
     simple_responsive: ResponsiveSimpleRewards = field(default_factory=ResponsiveSimpleRewards)
@@ -1215,6 +2609,45 @@ def active_rewards(stage: StageSpec) -> dict[str, bool]:
 
 def precision_rewards_for_stage(stage: StageSpec, params: EnvParams) -> PrecisionRewards:
     if stage.simple_reward:
+        phase = {**{name:f'phase_motion_refine_{target}' for target,name in MOTION_REFINE_STAGES.items()},
+                 'joint_tracking_phase_balance':'phase_balance',
+                 'joint_tracking_phase_move':'phase_move',
+                 'joint_tracking_phase_drive':'phase_drive',
+                 'joint_tracking_phase_track':'phase_track',
+                 'joint_tracking_phase_recover':'phase_recover',
+                 'joint_tracking_phase_standup':'phase_standup',
+                 'joint_tracking_phase_switch':'phase_switch',
+                 'joint_tracking_phase_coordinate':'phase_coordinate',
+                 'joint_tracking_phase_coordinate_refine':'phase_coordinate_refine',
+                 'joint_tracking_phase_pose_fresh':'phase_pose_fresh',
+                 'joint_tracking_phase_pose_repair':'phase_pose_repair',
+                 'joint_tracking_phase_pose_control':'phase_pose_control',
+                 'joint_tracking_phase_speed_track':'phase_speed_track',
+                 'joint_tracking_phase_speed_expand':'phase_speed_track',
+                 'joint_tracking_phase_motion_noise120':'phase_speed_quality_repair',
+                 'joint_tracking_phase_motion_support120':'phase_motion_support',
+                 'joint_tracking_phase_stance_repair120':'phase_stance_repair',
+                 'joint_tracking_phase_motion_expand200':'phase_motion_support',
+                 'joint_tracking_phase_speed_quality_repair120':'phase_speed_quality_repair',
+                 'joint_tracking_phase_speed_quality_repair150':'phase_speed_quality_repair',
+                 'joint_tracking_phase_speed_quality120':'phase_speed_quality',
+                 'joint_tracking_phase_speed_quality150':'phase_speed_quality',
+                 'joint_tracking_phase_speed_recover':'phase_speed_recover',
+                 'joint_tracking_phase_refine':'phase_refine'}.get(stage.name)
+        if phase:
+            return getattr(params,phase)
+        if stage.name == 'joint_tracking_all_commands_v6':
+            return params.all_commands_motion
+        if stage.name == 'joint_tracking_all_commands_v5':
+            return params.all_commands_tracking_support
+        if stage.simple_reward_profile == "coordinated":
+            return params.all_commands_coordinated
+        if stage.simple_reward_profile == "bounded":
+            return params.all_commands
+        if stage.simple_reward_profile == "bounded_v3":
+            return params.all_commands_roll_tight
+        if stage.simple_reward_profile == "bounded_upright":
+            return params.all_commands_upright
         if stage.simple_reward_profile == "responsive_survival":
             return params.simple_responsive_survival
         if stage.simple_reward_profile == "responsive":
@@ -1258,10 +2691,11 @@ def precision_rewards_for_stage(stage: StageSpec, params: EnvParams) -> Precisio
 def env_params_for_stage(stage: str | StageSpec) -> EnvParams:
     stage = STAGE_BY_NAME[stage] if isinstance(stage, str) else stage
     params = EnvParams()
+    params.wheel.target_lpf_hz = stage.wheel_target_lpf_hz
     if stage.robust_support:
         # Keep both wheel collision cylinders clear of the ground at reset,
         # including the bounded initial roll/pitch perturbation.
-        params.robot.reset_height = 0.315
+        params.robot.reset_height = 0.315 + (MODEL_WHEEL_RADIUS - 0.055)
         params.robust.pushes_enabled = True
         # Fixed moderate ranges, applied from the first reset. Delay remains zero
         # because the environment does not implement a delayed actuator channel.
@@ -1283,4 +2717,45 @@ def env_params_for_stage(stage: str | StageSpec) -> EnvParams:
         )
     if stage.name in ("joint_tracking_startup", "joint_tracking_startup_precision", "joint_tracking_startup_precision_fine"):
         params.robust.pushes_enabled = False
+    if stage.name == "joint_tracking_phase_standup":
+        params.robust.pushes_enabled = False
+        params.domain_randomization.actuator_delay_steps = (1, 2)
+    if stage.name in STANDUP160_STAGES:
+        params.domain_randomization = DomainRandomization(
+            base_mass_scale=(0.90, 1.20), base_inertia_scale=(0.85, 1.15),
+            base_com_offset_m=(0.02, 0.02), base_com_offset_z_m=0.015,
+            wheel_friction_scale=(0.25, 1.80), joint_damping_scale=(0.80, 1.20),
+            joint_kp_scale=(0.85, 1.15), joint_kd_scale=(0.80, 1.20),
+            wheel_torque_scale=(0.85, 1.15), wheel_speed_gain_scale=(0.70, 1.30),
+            actuator_delay_steps=(0, 2),
+        )
     return params
+
+
+# Only the new branch extends the actor interface; historical policies stay 38/94.
+
+def coordination_observable(stage):
+    return (stage if isinstance(stage, str) else stage.name) in (*MOTION_REFINE_STAGES.values(), "joint_tracking_phase_pose_fresh", "joint_tracking_phase_pose_repair", "joint_tracking_phase_pose_control", "joint_tracking_phase_speed_track", "joint_tracking_phase_speed_expand", "joint_tracking_phase_speed_recover", "joint_tracking_phase_speed_quality120", "joint_tracking_phase_speed_quality150", "joint_tracking_phase_speed_quality_repair120", "joint_tracking_phase_speed_quality_repair150", "joint_tracking_phase_motion_noise120", "joint_tracking_phase_motion_support120", "joint_tracking_phase_motion_expand200", "joint_tracking_phase_stance_repair120")
+
+def actor_observation_dim(stage):
+    item = STAGE_BY_NAME[stage] if isinstance(stage, str) else stage
+    return actor_frame_observation_dim(item) * item.actor_history_frames
+
+
+def actor_frame_observation_dim(stage):
+    stage = STAGE_BY_NAME[stage] if isinstance(stage, str) else stage
+    return ACTOR_OBS_DIM + (6 if measured_coordination(stage) else 3 if coordination_observable(stage) else 0)
+
+def observation_dim(stage):
+    return actor_observation_dim(stage) + PRIV_OBS_DIM
+
+
+def measured_coordination(stage):
+    return (stage if isinstance(stage,str) else stage.name) in (*MOTION_REFINE_STAGES.values(), "joint_tracking_phase_pose_control", "joint_tracking_phase_speed_track", "joint_tracking_phase_speed_expand", "joint_tracking_phase_speed_recover", "joint_tracking_phase_speed_quality120", "joint_tracking_phase_speed_quality150", "joint_tracking_phase_speed_quality_repair120", "joint_tracking_phase_speed_quality_repair150", "joint_tracking_phase_motion_noise120", "joint_tracking_phase_motion_support120", "joint_tracking_phase_motion_expand200", "joint_tracking_phase_stance_repair120")
+
+
+def interface_version(stage):
+    stage = STAGE_BY_NAME[stage] if isinstance(stage,str) else stage
+    return ("uz05_iface_v8_actor_history" if stage.actor_history_frames > 1 else
+            "uz05_iface_v7_hold_goal" if measured_coordination(stage) else
+            "uz05_iface_v6_coordination" if coordination_observable(stage) else "uz05_iface_v5")

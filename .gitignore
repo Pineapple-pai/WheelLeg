@@ -1,23 +1,68 @@
-# Python
+# Python & 测试/构建产物
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
+*.o
 *.egg-info/
+*.egg
+.eggs/
+build/
+dist/
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-# 运行产物与本地缓存（不入库）
+# 训练运行产物与本地缓存（不入库）
 /.cache/
 /runs/
 /logs/
 /diagnostics/
-/checkpoints/**/checkpoint_iter_*
 /.dsh-token-frugal/
+events.out.tfevents.*
+*.log
+/tests/
+# 训练权重默认不入库（已入库基线不受影响；发版入库请用 git add -f 或在下方添加 ! 白名单）
+/checkpoints/*
+/checkpoints/**/*_iter_*
+
+# 仿真/诊断/临时导出数据与录屏（保留模型自带的 FK 高度查找表与文档 GIF）
 *.npz
+!/models/**/fk_height_table.npz
 *.mp4
 *.avi
+*.mov
+*.mkv
+*.webm
 
-# 编辑器 / 系统
+# 大型原始 CAD 源文件（远超 Git 仓库体积上限，仅跟踪导出后的网格与 XML）
+*.stp
+*.step
+*.STP
+*.STEP
+*.iges
+*.igs
+*.sldprt
+*.sldasm
+*.x_t
+*.x_b
+
+# 环境变量 / 编辑器 / 系统文件
+.env
+.env.local
+.env.*.local
 .DS_Store
+Thumbs.db
+Desktop.ini
 *.swp
+*.swo
+*~
+*.tmp
+*.bak
 .idea/
 .vscode/
